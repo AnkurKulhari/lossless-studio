@@ -1,0 +1,163 @@
+{
+  "pbtResults": {},
+  "executionHistory": {
+    "1.1 Create project configuration and package skeleton": [
+      {
+        "executionId": "7469749d-5cce-4dc7-ad2e-0aebb1baa467",
+        "chatSessionId": "sess_382666d4-82f1-4414-ac6d-6e4d16094f0f",
+        "timestamp": 1797268457082
+      },
+      {
+        "executionId": "7469749d-5cce-4dc7-ad2e-0aebb1baa467",
+        "chatSessionId": "sess_382666d4-82f1-4414-ac6d-6e4d16094f0f",
+        "timestamp": 1797268605202
+      }
+    ],
+    "1.2 Implement the exception hierarchy in `backend/dsp/errors.py`": [
+      {
+        "executionId": "7469749d-5cce-4dc7-ad2e-0aebb1baa467",
+        "chatSessionId": "sess_382666d4-82f1-4414-ac6d-6e4d16094f0f",
+        "timestamp": 1797268612934
+      },
+      {
+        "executionId": "7469749d-5cce-4dc7-ad2e-0aebb1baa467",
+        "chatSessionId": "sess_382666d4-82f1-4414-ac6d-6e4d16094f0f",
+        "timestamp": 1797269126395
+      }
+    ],
+    "1.3 Create Hypothesis configuration and synthetic signal helpers": [
+      {
+        "executionId": "7469749d-5cce-4dc7-ad2e-0aebb1baa467",
+        "chatSessionId": "sess_382666d4-82f1-4414-ac6d-6e4d16094f0f",
+        "timestamp": 1797268617212
+      },
+      {
+        "executionId": "7469749d-5cce-4dc7-ad2e-0aebb1baa467",
+        "chatSessionId": "sess_382666d4-82f1-4414-ac6d-6e4d16094f0f",
+        "timestamp": 1797269127037
+      }
+    ],
+    "1. Set up project scaffolding and test infrastructure": [
+      {
+        "executionId": "7469749d-5cce-4dc7-ad2e-0aebb1baa467",
+        "chatSessionId": "sess_382666d4-82f1-4414-ac6d-6e4d16094f0f",
+        "timestamp": 1797269127225
+      }
+    ],
+    "2.1 Implement `backend/dsp/models.py`": [
+      {
+        "executionId": "af83043a-fdbd-44fc-8b28-f28d0cd9cf5e",
+        "chatSessionId": "sess_f4f13220-eafb-4a23-874f-3d3e34f58900",
+        "timestamp": 1797269394795
+      },
+      {
+        "executionId": "af83043a-fdbd-44fc-8b28-f28d0cd9cf5e",
+        "chatSessionId": "sess_f4f13220-eafb-4a23-874f-3d3e34f58900",
+        "timestamp": 1797269543190
+      }
+    ],
+    "2.2 Write property test for the float view": [
+      {
+        "executionId": "af83043a-fdbd-44fc-8b28-f28d0cd9cf5e",
+        "chatSessionId": "sess_f4f13220-eafb-4a23-874f-3d3e34f58900",
+        "timestamp": 1797269554865
+      },
+      {
+        "executionId": "af83043a-fdbd-44fc-8b28-f28d0cd9cf5e",
+        "chatSessionId": "sess_f4f13220-eafb-4a23-874f-3d3e34f58900",
+        "timestamp": 1797269670093
+      }
+    ],
+    "2.3 Implement container sniffing in `backend/dsp/reader.py`": [
+      {
+        "executionId": "af83043a-fdbd-44fc-8b28-f28d0cd9cf5e",
+        "chatSessionId": "sess_f4f13220-eafb-4a23-874f-3d3e34f58900",
+        "timestamp": 1797269557716
+      },
+      {
+        "executionId": "af83043a-fdbd-44fc-8b28-f28d0cd9cf5e",
+        "chatSessionId": "sess_f4f13220-eafb-4a23-874f-3d3e34f58900",
+        "timestamp": 1797269670609
+      }
+    ],
+    "2.4 Implement metadata reading": [
+      {
+        "executionId": "af83043a-fdbd-44fc-8b28-f28d0cd9cf5e",
+        "chatSessionId": "sess_f4f13220-eafb-4a23-874f-3d3e34f58900",
+        "timestamp": 1797269680324
+      },
+      {
+        "executionId": "af83043a-fdbd-44fc-8b28-f28d0cd9cf5e",
+        "chatSessionId": "sess_f4f13220-eafb-4a23-874f-3d3e34f58900",
+        "timestamp": 1797270086370
+      }
+    ],
+    "2.5 Implement soundfile decoding in `open_audio`": [
+      {
+        "executionId": "af83043a-fdbd-44fc-8b28-f28d0cd9cf5e",
+        "chatSessionId": "sess_f4f13220-eafb-4a23-874f-3d3e34f58900",
+        "timestamp": 1797270097075
+      },
+      {
+        "executionId": "af83043a-fdbd-44fc-8b28-f28d0cd9cf5e",
+        "chatSessionId": "sess_f4f13220-eafb-4a23-874f-3d3e34f58900",
+        "timestamp": 1797270420993
+      }
+    ],
+    "2.6 Implement the ffmpeg decode path for ALAC in MP4": [
+      {
+        "executionId": "af83043a-fdbd-44fc-8b28-f28d0cd9cf5e",
+        "chatSessionId": "sess_f4f13220-eafb-4a23-874f-3d3e34f58900",
+        "timestamp": 1797270493442
+      },
+      {
+        "executionId": "af83043a-fdbd-44fc-8b28-f28d0cd9cf5e",
+        "chatSessionId": "sess_f4f13220-eafb-4a23-874f-3d3e34f58900",
+        "timestamp": 1797270711472
+      }
+    ],
+    "2.7 Write property test for integer PCM decode round trip": [
+      {
+        "executionId": "af83043a-fdbd-44fc-8b28-f28d0cd9cf5e",
+        "chatSessionId": "sess_f4f13220-eafb-4a23-874f-3d3e34f58900",
+        "timestamp": 1797270723570
+      },
+      {
+        "executionId": "af83043a-fdbd-44fc-8b28-f28d0cd9cf5e",
+        "chatSessionId": "sess_f4f13220-eafb-4a23-874f-3d3e34f58900",
+        "timestamp": 1797270827057
+      }
+    ],
+    "2.8 Write property test for float WAV decode round trip": [
+      {
+        "executionId": "af83043a-fdbd-44fc-8b28-f28d0cd9cf5e",
+        "chatSessionId": "sess_f4f13220-eafb-4a23-874f-3d3e34f58900",
+        "timestamp": 1797270836830
+      },
+      {
+        "executionId": "af83043a-fdbd-44fc-8b28-f28d0cd9cf5e",
+        "chatSessionId": "sess_f4f13220-eafb-4a23-874f-3d3e34f58900",
+        "timestamp": 1797270902869
+      }
+    ],
+    "2.9 Write example and edge-case tests for the reader": [
+      {
+        "executionId": "af83043a-fdbd-44fc-8b28-f28d0cd9cf5e",
+        "chatSessionId": "sess_f4f13220-eafb-4a23-874f-3d3e34f58900",
+        "timestamp": 1797270914096
+      },
+      {
+        "executionId": "af83043a-fdbd-44fc-8b28-f28d0cd9cf5e",
+        "chatSessionId": "sess_f4f13220-eafb-4a23-874f-3d3e34f58900",
+        "timestamp": 1797271181136
+      }
+    ],
+    "2. Implement shared models and the audio reader": [
+      {
+        "executionId": "af83043a-fdbd-44fc-8b28-f28d0cd9cf5e",
+        "chatSessionId": "sess_f4f13220-eafb-4a23-874f-3d3e34f58900",
+        "timestamp": 1797271181644
+      }
+    ]
+  }
+}
