@@ -1,0 +1,9 @@
+numpy
+scipy
+soundfile
+mutagen
+pyloudnorm
+
+[dev]
+pytest
+hypothesis
