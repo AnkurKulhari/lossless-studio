@@ -15,10 +15,16 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from backend.api.routes import router
 from backend.api.state import AppState
 from backend.db import Database, Library, Scanner
+
+
+# The Vite dev server. In dev it proxies /api (same-origin), so CORS only matters
+# when the page talks to the API directly.
+DEV_ORIGINS = ["http://localhost:5173"]
 
 
 def default_db_path() -> Path:
@@ -60,6 +66,13 @@ def create_app(
             db.close()
 
     app = FastAPI(title="Lossless Studio", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=DEV_ORIGINS,
+        allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+        allow_headers=["Content-Type", "Range", "If-None-Match"],
+        expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "ETag"],
+    )
     app.include_router(router)
     return app
 

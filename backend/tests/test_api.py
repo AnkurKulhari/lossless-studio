@@ -1048,3 +1048,33 @@ def test_chromaprint_is_stored_when_fpcalc_is_available(tmp_path, music, monkeyp
 def test_chromaprint_is_null_without_fpcalc(scanned, client):
     db = client.app.state.lossless.db
     assert {r[0] for r in db.connect().execute("SELECT chromaprint FROM tracks")} == {None}
+
+
+# ---------------------------------------------------------------------------
+# CORS (Vite dev server)
+# ---------------------------------------------------------------------------
+
+
+def test_cors_preflight_allows_the_vite_dev_origin_for_batch_tags(client):
+    r = client.options(
+        "/api/tracks/batch-tags",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "PATCH",
+            "Access-Control-Request-Headers": "content-type",
+        },
+    )
+    assert r.status_code == 200
+    assert r.headers["access-control-allow-origin"] == "http://localhost:5173"
+    assert "PATCH" in r.headers["access-control-allow-methods"]
+
+
+def test_cors_exposes_range_headers_and_rejects_other_origins(scanned, client):
+    url = f"/api/tracks/{scanned['a.flac']['id']}/stream"
+    ok = client.get(url, headers={"Origin": "http://localhost:5173", "Range": "bytes=0-9"})
+    assert ok.status_code == 206
+    assert ok.headers["access-control-allow-origin"] == "http://localhost:5173"
+    assert "content-range" in ok.headers["access-control-expose-headers"].lower()
+
+    other = client.get(url, headers={"Origin": "http://evil.example", "Range": "bytes=0-9"})
+    assert "access-control-allow-origin" not in other.headers

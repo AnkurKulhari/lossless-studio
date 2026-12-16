@@ -1,0 +1,547 @@
+/**
+ * Web Audio playback engine.
+ *
+ * Audio is streamed from `GET /api/tracks/{id}/stream` (HTTP Range) by two
+ * persistent <audio> elements. Each feeds its own GainNode through
+ * `MediaElementAudioSourceNode`, then a shared master gain, so a long hi-res
+ * file is never decoded into memory in one piece.
+ *
+ *   single mode   One voice plays; the other preloads the next track and takes
+ *                 over a few milliseconds before the first one ends.
+ *   compare mode  Both voices play the same timeline. Deck A and Deck B differ
+ *                 only in which gain is open, so a switch is click-free and
+ *                 lands on the same timestamp. Each deck's gain is trimmed so
+ *                 both sit at the quieter deck's Integrated LUFS.
+ *
+ * Handoff between tracks is scheduled with a timer, not on the sample clock
+ * (HTMLMediaElement has no sample-accurate start), so expect a gap of a few
+ * milliseconds at best. See README for the trade-off.
+ */
+import { streamUrl } from "../api/client";
+import { type Deck, dbToLinear, matchLoudness, volumeToGain } from "../lib/loudness";
+
+export interface TrackRef {
+  id: number;
+  /** Integrated LUFS from the analysis report, if known. */
+  lufs: number | null;
+}
+
+export interface EngineState {
+  mode: "single" | "compare";
+  /** The track currently audible. */
+  trackId: number | null;
+  playing: boolean;
+  buffering: boolean;
+  duration: number;
+  error: string | null;
+  activeDeck: Deck;
+  deckTrackIds: Record<Deck, number | null>;
+  /** Loudness trim applied to each deck, in dB (<= 0). */
+  trimDb: Record<Deck, number>;
+  /** False when a deck has no Integrated LUFS, so no matching was applied. */
+  matched: boolean;
+}
+
+type EngineEvent = "trackchange" | "ended";
+type Listener = (trackId: number | null) => void;
+
+interface Voice {
+  el: HTMLAudioElement;
+  node: MediaElementAudioSourceNode;
+  gain: GainNode;
+  trackId: number | null;
+  failed: boolean;
+  /** Still playing the tail of a finished handoff; cannot be reused until it ends. */
+  draining: boolean;
+}
+
+const GAIN_TIME_CONSTANT_S = 0.006;
+const HANDOFF_LEAD_S = 0.04;
+const TICK_MS = 25;
+const DRIFT_CHECK_EVERY_TICKS = 8;
+const DRIFT_LIMIT_S = 0.03;
+const READY_TIMEOUT_MS = 10_000;
+
+const INITIAL: EngineState = {
+  mode: "single",
+  trackId: null,
+  playing: false,
+  buffering: false,
+  duration: 0,
+  error: null,
+  activeDeck: "A",
+  deckTrackIds: { A: null, B: null },
+  trimDb: { A: 0, B: 0 },
+  matched: false,
+};
+
+export function describeMediaError(el: HTMLMediaElement): string {
+  switch (el.error?.code) {
+    case MediaError.MEDIA_ERR_NETWORK:
+      return "The stream was interrupted. Check that the backend is running.";
+    case MediaError.MEDIA_ERR_DECODE:
+      return "This file could not be decoded.";
+    case MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED:
+      return "This browser cannot play this file. FLAC and WAV play in Chrome, Firefox and Safari; ALAC needs Safari.";
+    default:
+      return "Playback failed.";
+  }
+}
+
+export class AudioEngine {
+  private ctx: AudioContext | null = null;
+  private master: GainNode | null = null;
+  private voices: Voice[] = [];
+  private active = 0;
+  private deckVoice: Record<Deck, number> = { A: 0, B: 1 };
+  private queuedNext: number | null | undefined;
+  private volume = 1;
+  private token = 0;
+  private ticks = 0;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private state: EngineState = INITIAL;
+  private listeners = new Set<() => void>();
+  private handlers: Record<EngineEvent, Set<Listener>> = { trackchange: new Set(), ended: new Set() };
+
+  // -- observable state -----------------------------------------------------
+
+  subscribe = (fn: () => void): (() => void) => {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  };
+
+  getState = (): EngineState => this.state;
+
+  on(event: EngineEvent, fn: Listener): () => void {
+    this.handlers[event].add(fn);
+    return () => this.handlers[event].delete(fn);
+  }
+
+  private emit(event: EngineEvent, trackId: number | null): void {
+    for (const fn of this.handlers[event]) fn(trackId);
+  }
+
+  private set(patch: Partial<EngineState>): void {
+    const next = { ...this.state, ...patch };
+    const changed = (Object.keys(patch) as (keyof EngineState)[]).some((k) => !Object.is(this.state[k], next[k]));
+    if (!changed) return;
+    this.state = next;
+    for (const fn of this.listeners) fn();
+  }
+
+  /** Playhead of the audible track, in seconds. Cheap enough to call every frame. */
+  getCurrentTime(): number {
+    return this.audible()?.el.currentTime ?? 0;
+  }
+
+  // -- setup ----------------------------------------------------------------
+
+  private ensureContext(): AudioContext {
+    if (this.ctx) return this.ctx;
+    const ctx = new AudioContext({ latencyHint: "playback" });
+    const master = ctx.createGain();
+    master.gain.value = volumeToGain(this.volume);
+    master.connect(ctx.destination);
+    this.ctx = ctx;
+    this.master = master;
+    this.voices = [0, 1].map((i) => this.createVoice(ctx, master, i));
+    return ctx;
+  }
+
+  private createVoice(ctx: AudioContext, master: GainNode, index: number): Voice {
+    const el = new Audio();
+    el.preload = "auto";
+    const node = ctx.createMediaElementSource(el);
+    const gain = ctx.createGain();
+    gain.gain.value = 0;
+    node.connect(gain).connect(master);
+    const voice: Voice = { el, node, gain, trackId: null, failed: false, draining: false };
+
+    el.addEventListener("ended", () => this.onEnded(index));
+    el.addEventListener("error", () => this.onError(index));
+    el.addEventListener("waiting", () => this.isAudible(index) && this.set({ buffering: true }));
+    for (const type of ["playing", "canplay"] as const) {
+      el.addEventListener(type, () => this.isAudible(index) && this.set({ buffering: false }));
+    }
+    el.addEventListener("durationchange", () => {
+      if (this.isAudible(index) && Number.isFinite(el.duration)) this.set({ duration: el.duration });
+    });
+    // Follows pauses that did not come from us (media keys, OS controls).
+    el.addEventListener("pause", () => this.isAudible(index) && this.syncPlaying());
+    el.addEventListener("play", () => this.isAudible(index) && this.syncPlaying());
+    return voice;
+  }
+
+  // -- voice helpers --------------------------------------------------------
+
+  private audibleIndex(): number {
+    return this.state.mode === "compare" ? this.deckVoice[this.state.activeDeck] : this.active;
+  }
+
+  private audible(): Voice | undefined {
+    return this.voices[this.audibleIndex()];
+  }
+
+  private isAudible(index: number): boolean {
+    return this.voices.length > 0 && index === this.audibleIndex();
+  }
+
+  private syncPlaying(): void {
+    const v = this.audible();
+    this.set({ playing: !!v && !v.el.paused && !v.el.ended });
+    this.updateTimer();
+  }
+
+  private updateTimer(): void {
+    const need = this.state.playing;
+    if (need && this.timer === null) this.timer = setInterval(() => this.tick(), TICK_MS);
+    else if (!need && this.timer !== null) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  private setGain(voice: Voice, target: number, immediate: boolean): void {
+    const param = voice.gain.gain;
+    const now = this.ctx?.currentTime ?? 0;
+    param.cancelScheduledValues(now);
+    if (immediate) param.setValueAtTime(target, now);
+    else param.setTargetAtTime(target, now, GAIN_TIME_CONSTANT_S);
+  }
+
+  private assign(voice: Voice, trackId: number): void {
+    voice.trackId = trackId;
+    voice.failed = false;
+    voice.draining = false;
+    voice.el.src = streamUrl(trackId);
+  }
+
+  /** Stop a voice and drop its source so it can be reused. */
+  private release(voice: Voice): void {
+    voice.el.pause();
+    this.setGain(voice, 0, true);
+    voice.trackId = null;
+    voice.failed = false;
+    voice.draining = false;
+    voice.el.removeAttribute("src");
+    voice.el.load();
+  }
+
+  private friendlyPlayError(err: unknown): string {
+    if (err instanceof DOMException && err.name === "NotAllowedError") {
+      return "The browser blocked playback. Press play again.";
+    }
+    const v = this.audible();
+    return v?.el.error ? describeMediaError(v.el) : "Playback failed.";
+  }
+
+  // -- single-track playback -----------------------------------------------
+
+  /** Make `trackId` the audible track, optionally starting it at `startAt` seconds. */
+  async load(trackId: number, opts: { autoplay?: boolean; startAt?: number } = {}): Promise<void> {
+    const ctx = this.ensureContext();
+    void ctx.resume();
+    this.token++;
+    if (this.state.mode === "compare") this.leaveCompare();
+
+    const standby = 1 - this.active;
+    const preloaded = this.voices[standby]!.trackId === trackId && !this.voices[standby]!.failed;
+    if (preloaded) {
+      // The next track is already buffered: swap instead of reloading.
+      this.release(this.voices[this.active]!);
+      this.active = standby;
+    } else {
+      this.release(this.voices[standby]!);
+    }
+    const voice = this.voices[this.active]!;
+    if (voice.trackId !== trackId) this.assign(voice, trackId);
+    voice.draining = false;
+    this.queuedNext = undefined;
+    this.setGain(voice, 1, true);
+    voice.el.currentTime = opts.startAt ?? 0;
+    this.set({
+      mode: "single",
+      trackId,
+      error: null,
+      buffering: true,
+      duration: Number.isFinite(voice.el.duration) ? voice.el.duration : 0,
+      playing: false,
+    });
+    if (opts.autoplay ?? true) await this.play();
+  }
+
+  /** Preload the track that should follow the current one, or `null` for none. */
+  setNext(trackId: number | null): void {
+    if (this.voices.length === 0 || this.state.mode !== "single") return;
+    const standby = this.voices[1 - this.active]!;
+    if (standby.draining) {
+      this.queuedNext = trackId; // applied when the old track finishes
+      return;
+    }
+    this.applyNext(standby, trackId);
+  }
+
+  private applyNext(standby: Voice, trackId: number | null): void {
+    if (trackId === null) {
+      if (standby.trackId !== null) this.release(standby);
+    } else if (standby.trackId !== trackId) {
+      this.setGain(standby, 0, true);
+      this.assign(standby, trackId);
+    }
+  }
+
+  async play(): Promise<void> {
+    const ctx = this.ensureContext();
+    void ctx.resume();
+    try {
+      if (this.state.mode === "single") {
+        const v = this.audible();
+        if (!v || v.trackId === null) return;
+        if (v.el.ended) v.el.currentTime = 0;
+        await v.el.play();
+      } else {
+        const [a, b] = [this.voices[this.deckVoice.A]!, this.voices[this.deckVoice.B]!];
+        if (a.el.ended || b.el.ended) a.el.currentTime = b.el.currentTime = 0;
+        await Promise.all([a.el.play(), b.el.play()]);
+        this.alignInactive();
+      }
+      this.set({ error: null });
+    } catch (err) {
+      // A newer load() aborts this play(); that is not an error.
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      this.set({ error: this.friendlyPlayError(err) });
+    }
+    this.syncPlaying();
+  }
+
+  pause(): void {
+    for (const v of this.voices) if (!v.el.paused && !v.draining) v.el.pause();
+    this.syncPlaying();
+  }
+
+  seek(seconds: number): void {
+    const dur = this.state.duration;
+    const t = Math.max(0, dur > 0 ? Math.min(seconds, dur) : seconds);
+    if (this.state.mode === "compare") {
+      for (const d of ["A", "B"] as const) this.voices[this.deckVoice[d]]!.el.currentTime = t;
+    } else {
+      const v = this.audible();
+      if (v) v.el.currentTime = t;
+    }
+  }
+
+  setVolume(volume: number): void {
+    this.volume = volume;
+    if (this.ctx && this.master) {
+      this.master.gain.setTargetAtTime(volumeToGain(volume), this.ctx.currentTime, 0.015);
+    }
+  }
+
+  // -- A/B comparison -------------------------------------------------------
+
+  /**
+   * Put two tracks on Deck A and Deck B, loudness-matched, and make `active`
+   * audible. The shared timeline carries over from whatever is playing.
+   */
+  async enterCompare(a: TrackRef, b: TrackRef, active: Deck, opts: { autoplay?: boolean } = {}): Promise<void> {
+    const ctx = this.ensureContext();
+    void ctx.resume();
+    const token = ++this.token;
+
+    const wasPlaying = this.state.playing;
+    const current = this.audible();
+    const keepsTimeline =
+      this.state.mode === "compare" || (current?.trackId != null && (current.trackId === a.id || current.trackId === b.id));
+    const position = keepsTimeline && current ? current.el.currentTime : 0;
+
+    // Reuse a voice that already holds one of the tracks.
+    const holds = (id: number) => this.voices.findIndex((v) => v.trackId === id && !v.failed);
+    let ia = holds(a.id);
+    let ib = holds(b.id);
+    if (ia === -1 && ib === -1) {
+      ia = this.active;
+      ib = 1 - this.active;
+    } else if (ia === -1) ia = 1 - ib;
+    else if (ib === -1) ib = 1 - ia;
+
+    const pairs: [Deck, TrackRef, number][] = [
+      ["A", a, ia],
+      ["B", b, ib],
+    ];
+    for (const [, ref, index] of pairs) {
+      const voice = this.voices[index]!;
+      if (voice.trackId !== ref.id || voice.failed) this.assign(voice, ref.id);
+      voice.draining = false;
+    }
+    this.deckVoice = { A: ia, B: ib };
+    this.queuedNext = undefined;
+
+    const match = matchLoudness(a.lufs, b.lufs);
+    this.set({
+      mode: "compare",
+      activeDeck: active,
+      deckTrackIds: { A: a.id, B: b.id },
+      trimDb: match.db,
+      matched: match.matched,
+      trackId: active === "A" ? a.id : b.id,
+      error: null,
+      buffering: true,
+      playing: false,
+    });
+    this.applyDeckGains(true);
+
+    const voices = [this.voices[ia]!, this.voices[ib]!];
+    const ok = await Promise.all(voices.map((v) => whenReady(v.el)));
+    if (token !== this.token) return; // superseded by a newer load/enterCompare
+    if (!ok.every(Boolean)) {
+      const bad = voices.find((v) => v.el.error);
+      this.set({ buffering: false, error: bad ? describeMediaError(bad.el) : "A deck failed to load." });
+      return;
+    }
+    const duration = Math.min(...voices.map((v) => v.el.duration).filter(Number.isFinite));
+    const t = Math.min(position, Number.isFinite(duration) ? duration : position);
+    for (const v of voices) v.el.currentTime = t;
+    this.set({ buffering: false, duration: this.audible()?.el.duration ?? 0 });
+    if (opts.autoplay ?? wasPlaying) await this.play();
+    else this.syncPlaying();
+  }
+
+  /** Switch the audible deck at the current timestamp. */
+  selectDeck(deck: Deck): void {
+    if (this.state.mode !== "compare" || deck === this.state.activeDeck) return;
+    const from = this.voices[this.deckVoice[this.state.activeDeck]]!;
+    const to = this.voices[this.deckVoice[deck]]!;
+    if (Math.abs(to.el.currentTime - from.el.currentTime) > 0.02) to.el.currentTime = from.el.currentTime;
+    this.set({
+      activeDeck: deck,
+      trackId: this.state.deckTrackIds[deck],
+      duration: Number.isFinite(to.el.duration) ? to.el.duration : this.state.duration,
+    });
+    this.applyDeckGains(false);
+    this.syncPlaying();
+  }
+
+  /** Leave compare mode, keeping `keep` (default: the audible deck) playing. */
+  exitCompare(keep?: Deck): void {
+    if (this.state.mode !== "compare") return;
+    this.token++;
+    this.leaveCompare(keep);
+    this.syncPlaying();
+  }
+
+  private leaveCompare(keep: Deck = this.state.activeDeck): void {
+    const keepIndex = this.deckVoice[keep];
+    const other = this.voices[1 - keepIndex]!;
+    const kept = this.voices[keepIndex]!;
+    this.release(other);
+    this.active = keepIndex;
+    this.setGain(kept, 1, false); // single mode plays untrimmed
+    this.set({
+      mode: "single",
+      trackId: kept.trackId,
+      deckTrackIds: { A: null, B: null },
+      trimDb: { A: 0, B: 0 },
+      matched: false,
+      duration: Number.isFinite(kept.el.duration) ? kept.el.duration : 0,
+    });
+  }
+
+  private applyDeckGains(immediate: boolean): void {
+    for (const deck of ["A", "B"] as const) {
+      const open = deck === this.state.activeDeck;
+      const target = open ? dbToLinear(this.state.trimDb[deck]) : 0;
+      this.setGain(this.voices[this.deckVoice[deck]]!, target, immediate);
+    }
+  }
+
+  /** Pull the silent deck onto the audible deck's timestamp. */
+  private alignInactive(force = false): void {
+    if (this.state.mode !== "compare") return;
+    const from = this.voices[this.deckVoice[this.state.activeDeck]]!;
+    const other = this.voices[this.deckVoice[this.state.activeDeck === "A" ? "B" : "A"]]!;
+    if (force || Math.abs(other.el.currentTime - from.el.currentTime) > DRIFT_LIMIT_S) {
+      other.el.currentTime = from.el.currentTime;
+    }
+  }
+
+  // -- timers and media events ---------------------------------------------
+
+  private tick(): void {
+    if (this.state.mode === "compare") {
+      if (++this.ticks % DRIFT_CHECK_EVERY_TICKS === 0) this.alignInactive();
+      return;
+    }
+    const current = this.voices[this.active];
+    const next = this.voices[1 - this.active];
+    if (!current || !next || current.el.paused || next.trackId === null || next.failed || next.draining) return;
+    const remaining = current.el.duration - current.el.currentTime;
+    if (Number.isFinite(remaining) && remaining <= HANDOFF_LEAD_S && next.el.readyState >= 3) {
+      this.handoff(current, next);
+    }
+  }
+
+  private handoff(from: Voice, to: Voice): void {
+    this.active = 1 - this.active;
+    from.draining = true;
+    to.el.currentTime = 0;
+    this.setGain(to, 1, true);
+    void to.el.play().catch((err: unknown) => this.set({ error: this.friendlyPlayError(err) }));
+    this.queuedNext = undefined;
+    this.set({
+      trackId: to.trackId,
+      duration: Number.isFinite(to.el.duration) ? to.el.duration : 0,
+      error: null,
+    });
+    this.emit("trackchange", to.trackId);
+  }
+
+  private onEnded(index: number): void {
+    const voice = this.voices[index]!;
+    if (voice.draining) {
+      // The finished track's tail is done; reuse the voice for the next preload.
+      voice.draining = false;
+      this.release(voice);
+      if (this.queuedNext !== undefined) {
+        this.applyNext(voice, this.queuedNext);
+        this.queuedNext = undefined;
+      }
+      return;
+    }
+    if (!this.isAudible(index)) return;
+    if (this.state.mode === "compare") {
+      for (const d of ["A", "B"] as const) this.voices[this.deckVoice[d]]!.el.pause();
+    }
+    this.syncPlaying();
+    this.emit("ended", this.state.trackId);
+  }
+
+  private onError(index: number): void {
+    const voice = this.voices[index]!;
+    if (!voice.el.getAttribute("src")) return; // emitted by release()
+    voice.failed = true;
+    if (this.isAudible(index) || this.state.mode === "compare") {
+      this.set({ error: describeMediaError(voice.el), buffering: false, playing: false });
+    }
+  }
+}
+
+/** Resolves true once `el` can play, false on error or timeout. */
+function whenReady(el: HTMLMediaElement): Promise<boolean> {
+  if (el.error) return Promise.resolve(false);
+  if (el.readyState >= 3) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const done = (ok: boolean) => {
+      clearTimeout(timer);
+      el.removeEventListener("canplay", onReady);
+      el.removeEventListener("error", onError);
+      resolve(ok);
+    };
+    const onReady = () => done(true);
+    const onError = () => done(false);
+    const timer = setTimeout(() => done(false), READY_TIMEOUT_MS);
+    el.addEventListener("canplay", onReady);
+    el.addEventListener("error", onError);
+  });
+}
+
+export const engine = new AudioEngine();
