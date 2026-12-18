@@ -22,6 +22,7 @@ class Container(StrEnum):
     FLAC = "FLAC"
     WAV = "WAV"
     CAF = "CAF"
+    AIFF = "AIFF"
     MP4 = "MP4"
 
 

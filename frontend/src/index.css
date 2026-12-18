@@ -2,8 +2,10 @@
 
 @theme {
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", sans-serif;
-  --color-canvas: #1c1c1e;
-  --color-chrome: #252528;
+  --color-canvas: #161616;
+  --color-chrome: #222222;
+  --color-surface: #2a2a2a;
+  --color-raised: #343434;
   --color-accent: #fa243c;
   --color-hairline: rgba(255, 255, 255, 0.08);
 }
@@ -62,10 +64,7 @@ select:focus-visible,
 
 /* A faint tint behind the window so the translucent chrome has something to blur. */
 .app-backdrop {
-  background:
-    radial-gradient(900px 600px at 0% 0%, rgba(250, 36, 60, 0.1), transparent 60%),
-    radial-gradient(700px 500px at 100% 100%, rgba(90, 80, 255, 0.07), transparent 60%),
-    var(--color-canvas);
+  background: var(--color-canvas);
 }
 
 @keyframes slide-in {
@@ -125,5 +124,24 @@ select:focus-visible,
   *::after {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+/* Now Playing background drift: slow, small movements, transform only. */
+@keyframes np-drift-a {
+  from { transform: translate3d(0, 0, 0) rotate(0deg) scale(1); }
+  to { transform: translate3d(12vw, 8vh, 0) rotate(40deg) scale(1.15); }
+}
+@keyframes np-drift-b {
+  from { transform: translate3d(0, 0, 0) rotate(180deg) scale(1.1); }
+  to { transform: translate3d(-10vw, -10vh, 0) rotate(130deg) scale(0.95); }
+}
+@keyframes np-drift-c {
+  from { transform: translate3d(-8vw, 6vh, 0) rotate(0deg); }
+  to { transform: translate3d(10vw, -8vh, 0) rotate(-60deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .np-bg-layer {
+    animation: none !important;
   }
 }

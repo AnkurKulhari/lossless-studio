@@ -1,41 +1,40 @@
-import { AlertTriangle, AudioLines, Sparkles } from "lucide-react";
-import type { MouseEvent, ReactNode } from "react";
+import type { MouseEvent } from "react";
 import type { Track } from "../api/types";
 import { formatSpec } from "../lib/format";
 import { qualityTier, TIER_LABEL, type QualityTier } from "../lib/quality";
 
-const PILL = "inline-flex h-5 shrink-0 items-center gap-1 rounded-full px-2 text-[11px] font-medium leading-none tabular-nums whitespace-nowrap";
-
+/** "24-bit/96kHz" as plain tabular text. */
 export function SpecPill({ track }: { track: Track }) {
-  return <span className={`${PILL} bg-white/[0.07] text-white/70`}>{formatSpec(track.bit_depth, track.sample_rate)}</span>;
+  return <span className="text-[12px] whitespace-nowrap text-white/55 tabular-nums">{formatSpec(track.bit_depth, track.sample_rate)}</span>;
 }
 
+/** DR score as text; only heavily limited masters (below DR7) get a color. */
 export function DrPill({ score }: { score: number | null }) {
-  if (score == null) return null;
-  // DR below 7 is typical of heavily limited masters.
-  const tone = score < 7 ? "bg-amber-400/15 text-amber-300" : score >= 12 ? "bg-emerald-400/12 text-emerald-300" : "bg-white/[0.07] text-white/70";
+  if (score == null) return <span className="text-[12px] text-white/25">–</span>;
   return (
-    <span className={`${PILL} ${tone}`} title={`Dynamic range score DR${score}`}>
+    <span className={`text-[12px] tabular-nums ${score < 7 ? "text-amber-300" : "text-white/55"}`} title={`Dynamic range score DR${score}`}>
       DR{score}
     </span>
   );
 }
 
+const TAG = "inline-flex h-[22px] shrink-0 items-center rounded-md px-2 text-[11.5px] font-medium leading-none whitespace-nowrap";
+
 const TIER_STYLE: Record<QualityTier, string> = {
-  hires: "bg-gradient-to-r from-amber-300/20 to-rose-400/20 text-amber-200 ring-1 ring-inset ring-amber-300/25",
-  lossless: "bg-white/[0.07] text-white/75",
-  transcode: "bg-red-500/15 text-red-300 ring-1 ring-inset ring-red-400/25",
-  unknown: "bg-white/[0.05] text-white/40",
+  hires: "bg-white/[0.1] text-white",
+  lossless: "text-white/50 ring-1 ring-inset ring-white/[0.12]",
+  transcode: "bg-amber-400/[0.12] text-amber-300",
+  unknown: "text-white/35",
 };
 
-const TIER_ICON: Record<QualityTier, ReactNode> = {
-  hires: <Sparkles size={11} strokeWidth={2.25} />,
-  lossless: <AudioLines size={11} strokeWidth={2.25} />,
-  transcode: <AlertTriangle size={11} strokeWidth={2.25} />,
-  unknown: null,
+const SHORT_LABEL: Record<QualityTier, string> = {
+  hires: "Hi-Res",
+  lossless: "Lossless",
+  transcode: "Upsampled",
+  unknown: "Unavailable",
 };
 
-/** The Lossless / Hi-Res / Transcode pill. Pass `onClick` to make it open the DSP inspector. */
+/** The Lossless / Hi-Res / Upsampled-Transcode tag. A transcode verdict always replaces Hi-Res. */
 export function QualityBadge({
   track,
   onClick,
@@ -48,15 +47,9 @@ export function QualityBadge({
   className?: string;
 }) {
   const tier = qualityTier(track);
-  const label = compact && tier === "hires" ? "Hi-Res" : TIER_LABEL[tier];
-  const content = (
-    <>
-      {TIER_ICON[tier]}
-      {label}
-    </>
-  );
-  const cls = `${PILL} ${TIER_STYLE[tier]} ${className}`;
-  if (!onClick) return <span className={cls}>{content}</span>;
+  const label = compact ? SHORT_LABEL[tier] : TIER_LABEL[tier];
+  const cls = `${TAG} ${TIER_STYLE[tier]} ${className}`;
+  if (!onClick) return <span className={cls}>{label}</span>;
   return (
     <button
       type="button"
@@ -65,7 +58,7 @@ export function QualityBadge({
       aria-label={`${TIER_LABEL[tier]}. Open DSP inspector`}
       className={`${cls} transition hover:brightness-125 active:scale-95`}
     >
-      {content}
+      {label}
     </button>
   );
 }

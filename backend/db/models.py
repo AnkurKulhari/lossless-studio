@@ -22,6 +22,7 @@ from typing import Any
 import numpy as np
 
 from backend.dsp import AnalysisReport
+from backend.dsp.transcode import upsample_explanation
 
 
 class TrackStatus(StrEnum):
@@ -426,6 +427,9 @@ def analysis_report_dict(
             "nyquist_hz": r["transcode_nyquist_hz"],
             "agreement": r["transcode_agreement"],
             "segments": json.loads(r["transcode_segments"]),
+            "explanation": upsample_explanation(
+                r["transcode_verdict"], r["transcode_cutoff_hz"], r["transcode_nyquist_hz"]
+            ),
         },
         "spectrogram": spectrogram_dict(r) if include_spectrogram else None,
     }

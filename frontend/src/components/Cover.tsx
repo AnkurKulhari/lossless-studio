@@ -1,6 +1,7 @@
 import { Music2 } from "lucide-react";
 import { useState } from "react";
 import { coverUrl } from "../api/client";
+import { useCovers } from "../state/covers";
 
 /** Albums whose cover returned 404, so rows stop re-requesting them. */
 const missing = new Set<number>();
@@ -20,11 +21,20 @@ interface CoverProps {
   /** Icon size for the placeholder, in px. */
   iconSize?: number;
   rounded?: string;
+  /** Load immediately instead of lazily (large covers that are always on screen). */
+  eager?: boolean;
 }
 
-export function Cover({ albumId, className = "", iconSize = 18, rounded = "rounded-md" }: CoverProps) {
+export function Cover({ albumId, className = "", iconSize = 18, rounded = "rounded-md", eager = false }: CoverProps) {
   const [, rerender] = useState(0);
-  const failed = albumId !== null && missing.has(albumId);
+  const version = useCovers((s) => (albumId === null ? undefined : s.versions[albumId]));
+  const [seenVersion, setSeenVersion] = useState(version);
+  if (version !== seenVersion) {
+    // A cover was added or removed: forget the cached 404 so the image is requested again.
+    if (albumId !== null) missing.delete(albumId);
+    setSeenVersion(version);
+  }
+  const failed = albumId !== null && (version === "none" || missing.has(albumId));
   const base = `relative aspect-square shrink-0 overflow-hidden bg-zinc-800 ring-1 ring-inset ring-white/10 ${rounded} ${className}`;
 
   if (albumId === null || failed) {
@@ -38,9 +48,10 @@ export function Cover({ albumId, className = "", iconSize = 18, rounded = "round
   return (
     <div className={base}>
       <img
-        src={coverUrl(albumId)}
+        key={version ?? ""}
+        src={coverUrl(albumId, version)}
         alt=""
-        loading="lazy"
+        loading={eager ? "eager" : "lazy"}
         decoding="async"
         draggable={false}
         className="size-full object-cover"

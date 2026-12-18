@@ -8,6 +8,7 @@ The library is local-first and has no authentication, so bind to loopback only.
 """
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from collections.abc import AsyncIterator
@@ -17,6 +18,8 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from backend.api.artwork import ArtworkFinder, ArtworkService
+from backend.api.lrclib import LrclibClient
 from backend.api.routes import router
 from backend.api.state import AppState
 from backend.db import Database, Library, Scanner
@@ -44,6 +47,8 @@ def create_app(
     workers: int | None = None,
     fingerprint: bool = True,
     debounce_s: float = 1.5,
+    lrclib: LrclibClient | None = None,
+    artwork_finder: ArtworkFinder | None = None,
 ) -> FastAPI:
     """Build the app. The database opens on startup and closes on shutdown.
 
@@ -58,7 +63,18 @@ def create_app(
         db = Database(db_path if db_path is not None else default_db_path())
         library = Library(db)
         scanner = Scanner(library, workers=workers, fingerprint=fingerprint, debounce_s=debounce_s)
-        app.state.lossless = AppState(db=db, library=library, scanner=scanner)
+        if not os.environ.get("LOSSLESS_CONTACT"):
+            logging.getLogger(__name__).warning(
+                "LOSSLESS_CONTACT is not set; MusicBrainz asks clients to include a contact "
+                "(email or URL) in their User-Agent, and artwork lookups may be refused"
+            )
+        app.state.lossless = AppState(
+            db=db,
+            library=library,
+            scanner=scanner,
+            lrclib=lrclib or LrclibClient(),
+            artwork=ArtworkService(library, artwork_finder or ArtworkFinder()),
+        )
         try:
             yield
         finally:
@@ -69,7 +85,7 @@ def create_app(
     app.add_middleware(
         CORSMiddleware,
         allow_origins=DEV_ORIGINS,
-        allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "OPTIONS"],
         allow_headers=["Content-Type", "Range", "If-None-Match"],
         expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "ETag"],
     )

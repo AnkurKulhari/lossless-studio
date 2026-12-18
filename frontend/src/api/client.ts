@@ -1,5 +1,9 @@
 import type {
   AnalysisReport,
+  ArtworkFetchOut,
+  ArtworkUndoOut,
+  LyricsLookupOut,
+  LyricsOut,
   BatchTagsResponse,
   ScanStatus,
   SpectrogramPayload,
@@ -78,6 +82,29 @@ export const api = {
       body: JSON.stringify({ path }),
     });
   },
+  lyrics(id: number, signal?: AbortSignal): Promise<LyricsOut> {
+    return request(`/api/tracks/${id}/lyrics`, { signal });
+  },
+  lookupLyrics(id: number, signal?: AbortSignal): Promise<LyricsLookupOut> {
+    return request(`/api/tracks/${id}/lyrics/lookup`, { method: "POST", signal });
+  },
+  saveLyrics(id: number, text: string): Promise<LyricsOut> {
+    return request(`/api/tracks/${id}/lyrics`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+  },
+  fetchArtwork(trackId: number): Promise<ArtworkFetchOut> {
+    return request(`/api/tracks/${trackId}/artwork/fetch`, { method: "POST" });
+  },
+  undoArtwork(albumId: number, sha256: string): Promise<ArtworkUndoOut> {
+    return request(`/api/albums/${albumId}/artwork/undo`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sha256 }),
+    });
+  },
   batchTags(trackIds: number[], tags: TagUpdate): Promise<BatchTagsResponse> {
     return request("/api/tracks/batch-tags", {
       method: "PATCH",
@@ -87,6 +114,7 @@ export const api = {
   },
 };
 
-export const coverUrl = (albumId: number): string => `/api/albums/${albumId}/cover`;
+export const coverUrl = (albumId: number, version?: string): string =>
+  `/api/albums/${albumId}/cover${version ? `?v=${encodeURIComponent(version)}` : ""}`;
 export const streamUrl = (trackId: number): string => `/api/tracks/${trackId}/stream`;
 export const SCAN_STREAM_URL = "/api/scan/status?stream=true";

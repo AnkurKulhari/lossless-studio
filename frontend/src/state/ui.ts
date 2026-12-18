@@ -27,6 +27,9 @@ interface UiStore {
   inspectId: number | null;
   abPanelOpen: boolean;
   batchOpen: boolean;
+  /** Full-window Now Playing view. */
+  nowPlayingOpen: boolean;
+  setNowPlayingOpen: (open: boolean) => void;
 
   setSection: (s: Section) => void;
   setFacets: (patch: Partial<Facets>) => void;
@@ -56,6 +59,8 @@ export const useUi = create<UiStore>((set) => ({
   inspectId: null,
   abPanelOpen: false,
   batchOpen: false,
+  nowPlayingOpen: false,
+  setNowPlayingOpen: (nowPlayingOpen) => set({ nowPlayingOpen }),
 
   setSection: (section) =>
     set({

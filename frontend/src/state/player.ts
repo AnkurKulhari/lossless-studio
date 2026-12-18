@@ -49,6 +49,8 @@ interface PlayerStore {
   decks: Record<Deck, Track | null>;
 
   playTracks: (tracks: Track[], startIndex: number) => void;
+  /** Play the queue item at `index` without reordering the queue. */
+  jumpTo: (index: number) => void;
   togglePlay: () => void;
   next: () => void;
   prev: () => void;
@@ -105,6 +107,9 @@ export const usePlayer = create<PlayerStore>((set, get) => {
       }
     },
 
+    jumpTo: (index) => {
+      if (engine.getState().mode !== "compare") playIndex(index);
+    },
     togglePlay: () => {
       const { nowPlaying } = get();
       if (!nowPlaying) return;

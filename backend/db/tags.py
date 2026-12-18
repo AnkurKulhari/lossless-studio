@@ -17,9 +17,9 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from mutagen.flac import FLAC
+from mutagen.flac import FLAC, Picture
 from mutagen.id3 import APIC, TALB, TCON, TDRC, TIT2, TPE1, TPE2, TRCK, TPOS, Encoding
-from mutagen.mp4 import MP4
+from mutagen.mp4 import MP4, MP4Cover
 from mutagen.wave import WAVE
 
 from backend.db.models import (
@@ -432,6 +432,88 @@ def write_tags_in_place(path: Path, updates: Updates, current: Mapping[str, Any]
         raise
     except Exception as exc:  # mutagen raises MutagenError, struct.error, ...
         raise TagError(f"could not write tags: {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Embedded pictures (artwork)
+# ---------------------------------------------------------------------------
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(bytes(data)).hexdigest()
+
+
+def embedded_picture_hashes(path: Path) -> list[str]:
+    """SHA-256 of every embedded picture, in file order. Empty for other containers."""
+    container = sniff_container(path)
+    if container == Container.FLAC:
+        return [_sha(p.data) for p in FLAC(str(path)).pictures]
+    if container == Container.WAV:
+        tags = WAVE(str(path)).tags
+        return [_sha(f.data) for f in tags.getall("APIC")] if tags else []
+    if container == Container.MP4:
+        tags = MP4(str(path)).tags
+        return [_sha(c) for c in tags.get("covr", [])] if tags else []
+    return []
+
+
+def embed_front_cover_in_place(path: Path, cover: Cover) -> None:
+    container = sniff_container(path)
+    if container == Container.FLAC:
+        audio = FLAC(str(path))
+        pic = Picture()
+        pic.type, pic.mime, pic.desc, pic.data = _FRONT_COVER, cover.mime, "", cover.data
+        audio.add_picture(pic)
+        audio.save()
+    elif container == Container.WAV:
+        audio = WAVE(str(path))
+        if audio.tags is None:
+            audio.add_tags()
+        audio.tags.add(APIC(encoding=Encoding.UTF8, mime=cover.mime, type=_FRONT_COVER, desc="", data=cover.data))
+        version = 3 if audio.tags.version[:2] == (2, 3) else 4
+        audio.save(v2_version=version)
+    elif container == Container.MP4:
+        audio = MP4(str(path))
+        if audio.tags is None:
+            audio.add_tags()
+        fmt = MP4Cover.FORMAT_PNG if cover.mime == "image/png" else MP4Cover.FORMAT_JPEG
+        audio.tags["covr"] = list(audio.tags.get("covr", [])) + [MP4Cover(cover.data, imageformat=fmt)]
+        audio.save()
+    else:
+        raise TagError(f"artwork cannot be saved into {container.value} files")
+
+
+def remove_pictures_in_place(path: Path, sha256: str) -> None:
+    container = sniff_container(path)
+    if container == Container.FLAC:
+        audio = FLAC(str(path))
+        keep = [p for p in audio.pictures if _sha(p.data) != sha256]
+        audio.clear_pictures()
+        for p in keep:
+            audio.add_picture(p)
+        audio.save()
+    elif container == Container.WAV:
+        audio = WAVE(str(path))
+        if audio.tags is None:
+            return
+        keep = [f for f in audio.tags.getall("APIC") if _sha(f.data) != sha256]
+        audio.tags.delall("APIC")
+        for f in keep:
+            audio.tags.add(f)
+        version = 3 if audio.tags.version[:2] == (2, 3) else 4
+        audio.save(v2_version=version)
+    elif container == Container.MP4:
+        audio = MP4(str(path))
+        if audio.tags is None:
+            return
+        keep = [c for c in audio.tags.get("covr", []) if _sha(c) != sha256]
+        if keep:
+            audio.tags["covr"] = keep
+        elif "covr" in audio.tags:
+            del audio.tags["covr"]
+        audio.save()
+    else:
+        raise TagError(f"artwork cannot be edited in {container.value} files")
 
 
 __all__ = [

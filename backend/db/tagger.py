@@ -18,7 +18,7 @@ import os
 import shutil
 import threading
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -75,6 +75,10 @@ def batch_edit_tags(
     return results
 
 
+class FileChangedError(TagError):
+    """The file changed on disk since it was scanned."""
+
+
 def _edit_one(
     library: Library,
     track_id: int,
@@ -82,7 +86,11 @@ def _edit_one(
     indexed_mtime: int,
     indexed_size: int,
     updates: dict[str, str | int | None],
+    write: Callable[[Path], None] | None = None,
+    check: Callable[[Path, Path], None] | None = None,
 ) -> None:
+    """Edit one file safely. ``write`` replaces the tag-field writer and
+    ``check(original, scratch)`` adds verification on the edited copy."""
     path = Path(file_path)
     with _edit_lock:
         try:
@@ -91,7 +99,7 @@ def _edit_one(
             raise TagError(f"file is not accessible: {exc.strerror or exc}") from exc
         if (st.st_mtime_ns, st.st_size) != (indexed_mtime, indexed_size):
             # The stored analysis describes a different version of the file.
-            raise TagError("file changed on disk since it was scanned; rescan before editing")
+            raise FileChangedError("file changed on disk since it was scanned; rescan before editing")
 
         try:
             before_meta = read_metadata(path)
@@ -106,8 +114,13 @@ def _edit_one(
                 shutil.copy2(path, scratch)
             except OSError as exc:
                 raise TagError(f"could not create working copy: {exc.strerror or exc}") from exc
-            write_tags_in_place(scratch, updates, before.fields)
+            if write is None:
+                write_tags_in_place(scratch, updates, before.fields)
+            else:
+                write(scratch)
             after = _verify(scratch, before_meta, before.fields, before_digest, updates)
+            if check is not None:
+                check(path, scratch)
             try:
                 os.replace(scratch, path)
             except OSError as exc:
@@ -154,3 +167,106 @@ def _verify(
                 "the original was left untouched"
             )
     return after
+
+
+# ---------------------------------------------------------------------------
+# Lyrics and artwork (same copy, verify, replace path as tag edits)
+# ---------------------------------------------------------------------------
+
+
+def _row(library: Library, track_id: int):
+    row = library.get_track(track_id)
+    if row is None:
+        raise KeyError(track_id)
+    return row
+
+
+def save_lyrics(library: Library, track_id: int, text: str) -> str:
+    """Write ``text`` as the track's embedded lyrics. Returns the normalized text.
+
+    Raises ``KeyError``, ``LyricsError``, ``FileChangedError`` and ``TagError``.
+    """
+    from backend.db.lyrics import WRITABLE_CONTAINERS, LyricsError, read_embedded_lyrics, validate_lyrics_text, write_lyrics_in_place
+    from backend.db.tags import embedded_picture_hashes
+    from backend.dsp import sniff_container
+
+    text = validate_lyrics_text(text)
+    row = _row(library, track_id)
+    path = Path(row["file_path"])
+    if sniff_container(path) not in WRITABLE_CONTAINERS:
+        raise LyricsError(f"lyrics cannot be saved into {sniff_container(path).value} files")
+
+    def check(original: Path, scratch: Path) -> None:
+        if embedded_picture_hashes(scratch) != embedded_picture_hashes(original):
+            raise TagError("embedded pictures would have changed; the original was left untouched")
+        if read_embedded_lyrics(scratch) != text:
+            raise TagError("lyrics did not read back as written; the original was left untouched")
+
+    _edit_one(library, track_id, row["file_path"], row["mtime"], row["file_size"], {},
+              write=lambda p: write_lyrics_in_place(p, text), check=check)
+    return text
+
+
+def _lyrics_or_none(path: Path) -> str | None:
+    from backend.db.lyrics import read_embedded_lyrics
+    try:
+        return read_embedded_lyrics(path)
+    except Exception:
+        return None
+
+
+def embed_album_cover(library: Library, track_ids: Sequence[int], cover) -> list[TagEditResult]:
+    """Embed ``cover`` as the front cover into each track that has no picture."""
+    from backend.db.tags import embed_front_cover_in_place, embedded_picture_hashes
+
+    results: list[TagEditResult] = []
+    for track_id in track_ids:
+        try:
+            row = _row(library, track_id)
+
+            def check(original: Path, scratch: Path) -> None:
+                if embedded_picture_hashes(scratch) != embedded_picture_hashes(original) + [cover.sha256]:
+                    raise TagError("artwork did not read back as written; the original was left untouched")
+                if _lyrics_or_none(scratch) != _lyrics_or_none(original):
+                    raise TagError("lyrics would have changed; the original was left untouched")
+
+            _edit_one(library, track_id, row["file_path"], row["mtime"], row["file_size"], {},
+                      write=lambda p: embed_front_cover_in_place(p, cover), check=check)
+            results.append(TagEditResult(track_id, True))
+        except TagError as exc:
+            results.append(TagEditResult(track_id, False, str(exc)))
+        except Exception:
+            log.exception("unexpected error embedding artwork into track %s", track_id)
+            results.append(TagEditResult(track_id, False, "unexpected error; see server log"))
+    return results
+
+
+def remove_album_cover(library: Library, track_ids: Sequence[int], sha256: str) -> tuple[int, int, list[TagEditResult]]:
+    """Remove pictures whose hash is ``sha256``. Returns ``(removed, skipped, failures)``."""
+    from backend.db.tags import embedded_picture_hashes, remove_pictures_in_place
+
+    removed = skipped = 0
+    failures: list[TagEditResult] = []
+    for track_id in track_ids:
+        try:
+            row = _row(library, track_id)
+            before = embedded_picture_hashes(Path(row["file_path"]))
+            if sha256 not in before:
+                skipped += 1
+                continue
+
+            def check(original: Path, scratch: Path) -> None:
+                if embedded_picture_hashes(scratch) != [h for h in before if h != sha256]:
+                    raise TagError("artwork was not removed cleanly; the original was left untouched")
+                if _lyrics_or_none(scratch) != _lyrics_or_none(original):
+                    raise TagError("lyrics would have changed; the original was left untouched")
+
+            _edit_one(library, track_id, row["file_path"], row["mtime"], row["file_size"], {},
+                      write=lambda p: remove_pictures_in_place(p, sha256), check=check)
+            removed += 1
+        except TagError as exc:
+            failures.append(TagEditResult(track_id, False, str(exc)))
+        except Exception:
+            log.exception("unexpected error removing artwork from track %s", track_id)
+            failures.append(TagEditResult(track_id, False, "unexpected error; see server log"))
+    return removed, skipped, failures

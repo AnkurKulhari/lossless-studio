@@ -53,6 +53,8 @@ interface Voice {
   failed: boolean;
   /** Still playing the tail of a finished handoff; cannot be reused until it ends. */
   draining: boolean;
+  /** Automatic reloads after a network error since the last successful playback. */
+  retries: number;
 }
 
 const GAIN_TIME_CONSTANT_S = 0.006;
@@ -155,7 +157,8 @@ export class AudioEngine {
     const gain = ctx.createGain();
     gain.gain.value = 0;
     node.connect(gain).connect(master);
-    const voice: Voice = { el, node, gain, trackId: null, failed: false, draining: false };
+    const voice: Voice = { el, node, gain, trackId: null, failed: false, draining: false, retries: 0 };
+    el.addEventListener("playing", () => (voice.retries = 0));
 
     el.addEventListener("ended", () => this.onEnded(index));
     el.addEventListener("error", () => this.onError(index));
@@ -213,6 +216,7 @@ export class AudioEngine {
     voice.trackId = trackId;
     voice.failed = false;
     voice.draining = false;
+    voice.retries = 0;
     voice.el.src = streamUrl(trackId);
   }
 
@@ -518,6 +522,23 @@ export class AudioEngine {
   private onError(index: number): void {
     const voice = this.voices[index]!;
     if (!voice.el.getAttribute("src")) return; // emitted by release()
+    // A seek opens a new byte-range request; if the connection drops (the dev proxy does
+    // this when the previous range request is cancelled), reload and resume once or twice
+    // before reporting an error.
+    if (voice.el.error?.code === MediaError.MEDIA_ERR_NETWORK && voice.trackId !== null && voice.retries < 2) {
+      voice.retries++;
+      const el = voice.el;
+      const at = el.currentTime;
+      const resume = this.isAudible(index) && this.state.playing;
+      const onMeta = () => {
+        el.removeEventListener("loadedmetadata", onMeta);
+        el.currentTime = at;
+        if (resume) void el.play().catch(() => {});
+      };
+      el.addEventListener("loadedmetadata", onMeta);
+      el.src = streamUrl(voice.trackId);
+      return;
+    }
     voice.failed = true;
     if (this.isAudible(index) || this.state.mode === "compare") {
       this.set({ error: describeMediaError(voice.el), buffering: false, playing: false });

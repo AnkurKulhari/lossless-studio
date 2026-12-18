@@ -11,8 +11,9 @@ import { useUi } from "../state/ui";
 import { DrPill, QualityBadge, SpecPill } from "./Badges";
 import { Cover } from "./Cover";
 
-const ROW_HEIGHT = 52;
-const COLS = "grid-cols-[48px_minmax(200px,3fr)_minmax(100px,2fr)_minmax(250px,auto)_52px_76px]";
+const ROW_HEIGHT = 58;
+// Fixed widths after the album column, so every row's columns line up (each row is its own grid).
+const COLS = "grid-cols-[40px_minmax(200px,3fr)_minmax(120px,2fr)_104px_44px_160px_48px_84px]";
 
 function Equalizer({ animate }: { animate: boolean }) {
   return (
@@ -20,7 +21,7 @@ function Equalizer({ animate }: { animate: boolean }) {
       {[0, 1, 2].map((i) => (
         <span
           key={i}
-          className="w-[3px] rounded-sm bg-accent"
+          className="w-[3px] rounded-sm bg-white"
           style={{
             height: animate ? undefined : "40%",
             animation: animate ? `eq 0.9s ease-in-out ${i * 0.15}s infinite alternate` : undefined,
@@ -45,10 +46,11 @@ interface RowProps {
 
 const TrackRow = memo(function TrackRow({ track, index, start, selected, current, playing, onRowClick, onPlay }: RowProps) {
   const inspect = useUi((s) => s.inspect);
+  const inAlbum = useUi((s) => s.albumFilter !== null);
   const setDeck = usePlayer((s) => s.setDeck);
   const togglePlay = usePlayer((s) => s.togglePlay);
 
-  const bg = selected ? "bg-accent/25" : index % 2 === 0 ? "bg-white/[0.025] hover:bg-white/[0.08]" : "hover:bg-white/[0.08]";
+  const bg = selected ? "bg-white/[0.11]" : "hover:bg-white/[0.05]";
   const analyzed = track.status === "ok";
 
   return (
@@ -58,7 +60,7 @@ const TrackRow = memo(function TrackRow({ track, index, start, selected, current
       aria-rowindex={index + 2}
       onClick={(e) => onRowClick({ shift: e.shiftKey, toggle: e.metaKey || e.ctrlKey }, index)}
       onDoubleClick={() => onPlay(index)}
-      className={`group absolute top-0 left-0 grid w-full items-center gap-x-3 rounded-lg px-2 select-none ${COLS} ${bg}`}
+      className={`group absolute top-0 left-0 grid w-full items-center gap-x-3 rounded-xl px-2 select-none ${COLS} ${bg}`}
       style={{ height: ROW_HEIGHT, transform: `translateY(${start}px)` }}
     >
       <div role="gridcell" className="relative flex justify-center">
@@ -73,7 +75,7 @@ const TrackRow = memo(function TrackRow({ track, index, start, selected, current
           }}
           className={`grid size-[18px] place-items-center rounded-full border transition ${
             selected
-              ? "border-accent bg-accent text-white"
+              ? "border-white bg-white text-black"
               : "border-white/25 text-transparent opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
           }`}
         >
@@ -81,14 +83,14 @@ const TrackRow = memo(function TrackRow({ track, index, start, selected, current
         </button>
         {!selected && (
           <span className="pointer-events-none absolute text-[12px] text-white/40 tabular-nums group-hover:hidden">
-            {current ? <Equalizer animate={playing} /> : (track.track_number ?? index + 1)}
+            {current ? <Equalizer animate={playing} /> : inAlbum ? (track.track_number ?? index + 1) : index + 1}
           </span>
         )}
       </div>
 
       <div role="gridcell" className="flex min-w-0 items-center gap-3">
         <div className="relative shrink-0">
-          <Cover albumId={track.album_id} className="size-9" iconSize={14} rounded="rounded" />
+          <Cover albumId={track.album_id} className="size-10" iconSize={14} rounded="rounded-lg" />
           <button
             type="button"
             aria-label={current && playing ? `Pause ${trackTitle(track)}` : `Play ${trackTitle(track)}`}
@@ -97,26 +99,29 @@ const TrackRow = memo(function TrackRow({ track, index, start, selected, current
               if (current) togglePlay();
               else onPlay(index);
             }}
-            className="absolute inset-0 grid place-items-center rounded bg-black/55 text-white opacity-0 transition group-hover:opacity-100 focus-visible:opacity-100"
+            className="absolute inset-0 grid place-items-center rounded-lg bg-black/55 text-white opacity-0 transition group-hover:opacity-100 focus-visible:opacity-100"
           >
             {current && playing ? <Pause size={14} fill="currentColor" /> : <Play size={14} fill="currentColor" />}
           </button>
         </div>
         <div className="min-w-0">
-          <div className={`truncate text-[13px] leading-[18px] ${current ? "font-semibold text-accent" : "text-white"}`}>
+          <div className={`truncate text-[13px] leading-[18px] ${current ? "font-semibold text-white" : "text-white/90"}`}>
             {trackTitle(track)}
           </div>
           <div className="truncate text-[12px] leading-4 text-white/50">{trackArtist(track)}</div>
         </div>
       </div>
 
-      <div role="gridcell" className="truncate text-[13px] text-white/60">
+      <div role="gridcell" className="truncate text-[13px] text-white/55">
         {track.album ?? "–"}
       </div>
-
-      <div role="gridcell" className="flex items-center justify-end gap-1.5">
+      <div role="gridcell" className="truncate">
         {analyzed && <SpecPill track={track} />}
+      </div>
+      <div role="gridcell" className="truncate">
         {analyzed && <DrPill score={track.dr_score} />}
+      </div>
+      <div role="gridcell" className="min-w-0">
         <QualityBadge track={track} onClick={analyzed ? (e) => (e.stopPropagation(), inspect(track.id)) : undefined} />
       </div>
 
@@ -212,16 +217,16 @@ export function TrackList({ tracks }: { tracks: LibTrack[] }) {
     <div role="grid" aria-label="Tracks" aria-rowcount={tracks.length + 1} aria-multiselectable className="flex min-h-0 flex-1 flex-col">
       <div
         role="row"
-        className={`grid shrink-0 items-center gap-x-3 border-b border-hairline px-4 py-2 text-[11px] font-medium text-white/40 ${COLS}`}
+        className={`grid shrink-0 items-center gap-x-3 mx-4 border-b border-hairline px-2 pb-2 text-[11.5px] font-medium text-white/40 ${COLS}`}
       >
         <span role="columnheader" className="text-center">
           #
         </span>
         <span role="columnheader">Title</span>
         <span role="columnheader">Album</span>
-        <span role="columnheader" className="text-right">
-          Quality
-        </span>
+        <span role="columnheader">Format</span>
+        <span role="columnheader">DR</span>
+        <span role="columnheader">Quality</span>
         <span role="columnheader" className="text-right">
           Time
         </span>
@@ -234,7 +239,7 @@ export function TrackList({ tracks }: { tracks: LibTrack[] }) {
         ref={scroller}
         tabIndex={0}
         onKeyDown={onKeyDown}
-        className="min-h-0 flex-1 overflow-y-auto px-2 pb-28 outline-none"
+        className="min-h-0 flex-1 overflow-y-auto px-4 pt-1 pb-32 outline-none"
         onClick={(e) => e.target === e.currentTarget && clearSelection()}
       >
         <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>

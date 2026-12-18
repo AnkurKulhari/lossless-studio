@@ -11,7 +11,7 @@ function Message({ icon, title, children, action }: { icon: ReactNode; title: st
   return (
     <div className="grid flex-1 place-items-center px-8 pb-28">
       <div className="max-w-sm text-center">
-        <div className="mx-auto mb-3 grid size-12 place-items-center rounded-2xl bg-white/[0.06] text-white/50">{icon}</div>
+        <div className="mx-auto mb-3 grid size-12 place-items-center rounded-2xl bg-surface text-white/50">{icon}</div>
         <h3 className="text-[15px] font-semibold text-white">{title}</h3>
         {children && <p className="mt-1 text-[12.5px] leading-snug text-white/50">{children}</p>}
         {action && <div className="mt-3">{action}</div>}
@@ -61,7 +61,7 @@ export function Library() {
           <button
             type="button"
             onClick={() => void reload()}
-            className="h-8 rounded-lg bg-accent px-4 text-[13px] font-semibold text-white transition hover:brightness-110"
+            className="h-9 rounded-xl bg-white px-4 text-[13px] font-semibold text-black transition hover:bg-white/90"
           >
             Try again
           </button>
@@ -92,7 +92,7 @@ export function Library() {
       </Message>
     ) : (
       <Message icon={<FolderSearch size={22} />} title="Nothing here yet">
-        Enter a folder in the Folder Scanner (lower left) to index and analyze your lossless files.
+        Open the folder scanner in the left rail to index and analyze your lossless files.
       </Message>
     );
   } else if (view === "albums" && !albumFilter) {
@@ -122,7 +122,7 @@ export function Library() {
 
   return (
     <>
-      <TopBar shown={tracks.length} albumCount={albums.length} />
+      <TopBar shown={tracks.length} albumCount={albums.length} results={tracks} />
       {body}
     </>
   );

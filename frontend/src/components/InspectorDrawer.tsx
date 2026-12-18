@@ -57,6 +57,7 @@ const VERDICT: Record<Verdict, { label: string; tone: Tone }> = {
 };
 
 function verdictExplanation(r: AnalysisReport["transcode"]): string {
+  if (r.explanation) return r.explanation;
   const cut = r.cutoff_hz != null ? formatHz(r.cutoff_hz) : "an unknown frequency";
   switch (r.verdict) {
     case "AUTHENTIC_LOSSLESS":
@@ -256,6 +257,8 @@ function DrawerBody({ id, track, onClose, onPlay }: { id: number; track: Track |
   const { report, reportError, spec, specError, loading } = useAnalysis(id);
   const l = report?.loudness;
   const t = report?.transcode;
+  // The fresh report is authoritative: show its verdict even if the track row is stale.
+  const badgeTrack = track && t ? { ...track, transcode_verdict: t.verdict } : track;
 
   const truePeakTone: Tone = l?.true_peak_dbtp == null ? "neutral" : l.true_peak_dbtp > 0 ? "bad" : l.true_peak_dbtp > -1 ? "warn" : "neutral";
   const clipped = l?.clipping.clipped_samples ?? 0;
@@ -274,7 +277,7 @@ function DrawerBody({ id, track, onClose, onPlay }: { id: number; track: Track |
           </div>
           <div className="truncate text-[12px] text-white/55">{track ? trackArtist(track) : ""}</div>
           <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-white/50 tabular-nums">
-            {track && <QualityBadge track={track} />}
+            {badgeTrack && <QualityBadge track={badgeTrack} />}
             {report && (
               <span>
                 {report.metadata.codec} · {formatSpec(report.metadata.bits_per_sample, report.metadata.sample_rate)} ·{" "}

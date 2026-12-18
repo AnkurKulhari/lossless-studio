@@ -1078,3 +1078,11 @@ def test_cors_exposes_range_headers_and_rejects_other_origins(scanned, client):
 
     other = client.get(url, headers={"Origin": "http://evil.example", "Range": "bytes=0-9"})
     assert "access-control-allow-origin" not in other.headers
+
+
+def test_scanner_accepts_every_aiff_extension():
+    from backend.db.scanner import is_audio_name
+
+    for name in ("a.aiff", "b.aif", "c.aifc", "D.AIFF"):
+        assert is_audio_name(name), name
+    assert not is_audio_name("._a.aiff")  # AppleDouble forks stay ignored

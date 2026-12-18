@@ -16,6 +16,7 @@ dependencies = [
     "fastapi>=0.115",
     "uvicorn",
     "watchdog",
+    "certifi",
 ]
 
 [project.optional-dependencies]

@@ -37,6 +37,9 @@ _AUDIO_MIME = {
     ".m4a": "audio/mp4",
     ".mp4": "audio/mp4",
     ".caf": "audio/x-caf",
+    ".aif": "audio/aiff",
+    ".aiff": "audio/aiff",
+    ".aifc": "audio/aiff",
 }
 _SSE_INTERVAL_S = 0.5
 _SSE_KEEPALIVE_S = 15.0
@@ -238,3 +241,116 @@ def album_cover(album_id: int, state: State, request: Request) -> Response:
     if request.headers.get("if-none-match") == headers["ETag"]:
         return Response(status_code=304, headers=headers)
     return Response(content=data, media_type=mime, headers=headers)
+
+
+# ---------------------------------------------------------------------------
+# Lyrics
+# ---------------------------------------------------------------------------
+
+from pathlib import Path  # noqa: E402
+
+from pydantic import BaseModel, ConfigDict, Field  # noqa: E402
+
+from backend.api.webclient import ServiceUnavailable  # noqa: E402
+from backend.db.lyrics import WRITABLE_CONTAINERS, LyricsError, parse_lyrics, read_embedded_lyrics  # noqa: E402
+from backend.db.tagger import FileChangedError, save_lyrics  # noqa: E402
+from backend.db.tags import TagError  # noqa: E402
+from backend.dsp import DspError, sniff_container  # noqa: E402
+
+
+class LyricsSaveIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(min_length=1, max_length=100_000)
+
+
+class ArtworkUndoIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+def _lyrics_out(track_id: int, path: str) -> dict[str, Any]:
+    if not os.path.isfile(path):
+        raise HTTPException(404, "audio file is missing from disk")
+    try:
+        container = sniff_container(Path(path))
+        text = read_embedded_lyrics(Path(path))
+    except (DspError, OSError, Exception) as exc:  # mutagen raises many types on damaged files
+        raise HTTPException(422, f"cannot read lyrics: {exc}") from exc
+    return {
+        "track_id": track_id,
+        "writable": container in WRITABLE_CONTAINERS,
+        "container": container.value,
+        "lyrics": parse_lyrics(text).to_dict() if text else None,
+    }
+
+
+@router.get("/tracks/{track_id}/lyrics")
+def track_lyrics(track_id: int, state: State) -> dict[str, Any]:
+    """Lyrics embedded in the file, parsed into timed lines when they are LRC."""
+    track = _require_track(state, track_id)
+    return _lyrics_out(track_id, track["file_path"])
+
+
+@router.post("/tracks/{track_id}/lyrics/lookup")
+def lookup_lyrics(track_id: int, state: State) -> Any:
+    """Search LRCLIB with the track's title, artist, album and duration. Nothing is saved."""
+    track = _require_track(state, track_id)
+    title, artist = (track["title"] or "").strip(), (track["artist"] or track["album_artist"] or "").strip()
+    if not title or not artist:
+        raise HTTPException(422, "title and artist tags are required to search for lyrics")
+    try:
+        r = state.lrclib.lookup(title, artist, track["album"], track["duration_sec"])
+    except ServiceUnavailable as exc:
+        if exc.retry_after_s is not None:
+            return Response(
+                content=json.dumps({"detail": f"LRCLIB is busy. Try again in {exc.retry_after_s} s."}),
+                status_code=503, media_type="application/json",
+                headers={"Retry-After": str(exc.retry_after_s)},
+            )
+        raise HTTPException(502, f"Couldn't reach LRCLIB: {exc}") from exc
+    return {
+        "status": r.status,
+        "searched_title": title,
+        "searched_artist": artist,
+        "match": r.match,
+        "lyrics": parse_lyrics(r.text).to_dict() if r.text else None,
+    }
+
+
+@router.put("/tracks/{track_id}/lyrics")
+def put_lyrics(track_id: int, body: LyricsSaveIn, state: State) -> dict[str, Any]:
+    """Write lyrics into the file's tags. Audio data is never rewritten."""
+    track = _require_track(state, track_id)
+    try:
+        save_lyrics(state.library, track_id, body.text)
+    except LyricsError as exc:
+        code = 415 if "cannot be saved" in str(exc) else 422
+        raise HTTPException(code, str(exc)) from exc
+    except FileChangedError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except TagError as exc:
+        raise HTTPException(500, str(exc)) from exc
+    return _lyrics_out(track_id, track["file_path"])
+
+
+# ---------------------------------------------------------------------------
+# Artwork
+# ---------------------------------------------------------------------------
+
+
+@router.post("/tracks/{track_id}/artwork/fetch")
+def fetch_artwork(track_id: int, state: State) -> dict[str, Any]:
+    """Find and embed artwork for the track's album when it has none."""
+    try:
+        return state.artwork.fetch_for_track(track_id)
+    except KeyError as exc:
+        raise HTTPException(404, f"track {track_id} not found") from exc
+
+
+@router.post("/albums/{album_id}/artwork/undo")
+def undo_artwork(album_id: int, body: ArtworkUndoIn, state: State) -> dict[str, Any]:
+    """Remove artwork that was added automatically, matched by its SHA-256."""
+    try:
+        return state.artwork.undo(album_id, body.sha256)
+    except KeyError as exc:
+        raise HTTPException(404, f"album {album_id} not found") from exc

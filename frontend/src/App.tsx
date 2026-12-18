@@ -4,7 +4,8 @@ import { ABPanel } from "./components/ABPanel";
 import { BatchEditModal } from "./components/BatchEditModal";
 import { InspectorDrawer } from "./components/InspectorDrawer";
 import { Library } from "./components/Library";
-import { Sidebar } from "./components/Sidebar";
+import { NowPlaying } from "./components/NowPlaying";
+import { Rail } from "./components/Rail";
 import { Toasts } from "./components/Toasts";
 import { Transport } from "./components/Transport";
 import { useLibrary } from "./state/library";
@@ -55,7 +56,7 @@ export default function App() {
   useShortcuts();
   return (
     <div className="app-backdrop flex h-full text-white">
-      <Sidebar />
+      <Rail />
       <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
         <Library />
         <InspectorDrawer />
@@ -64,6 +65,7 @@ export default function App() {
         <Toasts />
       </main>
       <BatchEditModal />
+      <NowPlaying />
     </div>
   );
 }

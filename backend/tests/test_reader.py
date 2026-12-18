@@ -15,6 +15,7 @@ import soundfile as sf
 from hypothesis import example, given
 from hypothesis import strategies as st
 from hypothesis.extra.numpy import arrays
+from mutagen.aiff import AIFF
 from mutagen.flac import FLAC
 from mutagen.id3 import TIT2, TPE1
 from mutagen.wave import WAVE
@@ -276,6 +277,8 @@ def _build_mp4(
         ("rf64", b"RF64" + bytes(4) + b"WAVE" + bytes(52), Container.WAV),
         ("bw64", b"BW64" + bytes(4) + b"WAVE" + bytes(52), Container.WAV),
         ("caf", b"caff" + bytes(60), Container.CAF),
+        ("aiff", b"FORM" + bytes(4) + b"AIFF" + bytes(52), Container.AIFF),
+        ("aifc", b"FORM" + bytes(4) + b"AIFC" + bytes(52), Container.AIFF),
         ("mp4", struct.pack(">I", 24) + b"ftypM4A " + bytes(52), Container.MP4),
     ],
 )
@@ -802,3 +805,77 @@ def test_truncated_wav_reports_frame_count_warning(tmp_path: Path) -> None:
     assert decoded.samples.shape == (decoded.metadata.frames, 2)
     assert decoded.metadata.sample_rate == _FS
     assert any("frame count" in w for w in decoded.metadata.warnings)
+
+
+# --- AIFF / AIFF-C ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("suffix", [".aiff", ".aif", ".bin"])
+@pytest.mark.parametrize("bits", [8, 16, 24, 32])
+@pytest.mark.parametrize("channels", [1, 2])
+def test_aiff_pcm_round_trips_bit_exactly(tmp_path: Path, suffix: str, bits: int, channels: int) -> None:
+    """AIFF is big-endian PCM; the decoder must return the native-scale samples that were written."""
+    data = _noise(1000, channels, bits)
+    path = tmp_path / f"t{suffix}"
+    subtype = {8: "PCM_S8", 16: "PCM_16", 24: "PCM_24", 32: "PCM_32"}[bits]
+    sf.write(str(path), data << (32 - bits), _FS, subtype=subtype, format="AIFF")
+    assert sniff_container(path) == Container.AIFF
+    audio = open_audio(path)
+    assert audio.samples.dtype == np.int32
+    np.testing.assert_array_equal(audio.samples, data)
+    m = audio.metadata
+    assert (m.container, m.codec) == (Container.AIFF, Codec.PCM)
+    assert (m.sample_rate, m.channels, m.frames, m.bits_per_sample) == (_FS, channels, 1000, bits)
+    assert m.sample_format == SampleFormat.INT and m.warnings == ()
+
+
+def test_aiff_c_little_endian_pcm_is_decoded(tmp_path: Path) -> None:
+    """Apple's 'sowt' AIFF-C stores little-endian PCM."""
+    data = _noise(500, 2, 16)
+    path = tmp_path / "t.aifc"
+    sf.write(str(path), data << 16, _FS, subtype="PCM_16", format="AIFF", endian="LITTLE")
+    assert sniff_container(path) == Container.AIFF
+    np.testing.assert_array_equal(open_audio(path).samples, data)
+
+
+def test_float_aiff_has_no_integer_bit_depth(tmp_path: Path) -> None:
+    path = tmp_path / "float.aiff"
+    x = np.linspace(-1, 1, 400, dtype=np.float32)[:, None]
+    sf.write(str(path), x, 48000, subtype="FLOAT", format="AIFF")
+    audio = open_audio(path)
+    assert audio.metadata.sample_format == SampleFormat.FLOAT
+    assert audio.metadata.bits_per_sample is None
+    np.testing.assert_allclose(audio.samples[:, 0], x[:, 0], atol=1e-7)
+
+
+def test_aiff_id3_tags_are_read(tmp_path: Path) -> None:
+    path = tmp_path / "tagged.aiff"
+    sf.write(str(path), _noise(300, 2, 16) << 16, _FS, subtype="PCM_16", format="AIFF")
+    audio = AIFF(str(path))
+    audio.add_tags()
+    audio.tags.add(TIT2(encoding=3, text=["Aria"]))
+    audio.tags.add(TPE1(encoding=3, text=["Kimiko"]))
+    audio.save()
+    meta = read_metadata(path)
+    assert meta.tags["tit2"] == ("Aria",)
+    assert meta.tags["tpe1"] == ("Kimiko",)
+    assert meta.warnings == ()
+
+
+def test_aiff_c_with_lossy_codec_is_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "ulaw.aifc"
+    sf.write(str(path), _noise(400, 1, 16) << 16, 8000, subtype="ULAW", format="AIFF")
+    assert sniff_container(path) == Container.AIFF
+    with pytest.raises(UnsupportedFormatError):
+        read_metadata(path)
+
+
+def test_truncated_aiff_is_reported_as_a_frame_count_mismatch(tmp_path: Path) -> None:
+    """libsndfile reads what is there; the header's declared length exposes the cut."""
+    path = tmp_path / "t.aiff"
+    sf.write(str(path), _noise(4000, 2, 16) << 16, _FS, subtype="PCM_16", format="AIFF")
+    path.write_bytes(path.read_bytes()[:3000])
+    assert read_metadata(path).frames == 4000
+    audio = open_audio(path)
+    assert audio.samples.shape[0] < 4000
+    assert any("frame count mismatch" in w for w in audio.metadata.warnings)

@@ -16,6 +16,7 @@ from typing import Any
 import mutagen
 import numpy as np
 import soundfile as sf
+from mutagen.aiff import AIFF
 from mutagen.flac import FLAC
 from mutagen.id3 import Frame
 from mutagen.mp4 import MP4
@@ -33,6 +34,7 @@ _ID3_HEADER_LEN = 10
 _ID3_FOOTER_LEN = 10
 _ID3_FOOTER_FLAG = 0x10  # bit 4 of the ID3v2 flags byte
 _RIFF_MAGICS = (b"RIFF", b"RF64", b"BW64")
+_AIFF_FORMS = (b"AIFF", b"AIFC")  # FORM type of AIFF and AIFF-C files
 
 
 def _id3v2_total_size(head: bytes) -> int | None:
@@ -67,6 +69,8 @@ def _match_signature(head: bytes) -> Container | None:
         return Container.WAV
     if head[:4] == b"caff":
         return Container.CAF
+    if head[:4] == b"FORM" and head[8:12] in _AIFF_FORMS:
+        return Container.AIFF
     if head[4:8] == b"ftyp":
         return Container.MP4
     return None
@@ -161,6 +165,8 @@ def _normalize_tags(items: Iterable[tuple[Any, Any]]) -> dict[str, tuple[str, ..
             raw = getattr(raw, "text", None)
             if raw is None:
                 continue
+            if isinstance(raw, str):  # USLT and similar frames hold one string, not a list
+                raw = [raw]
         elif isinstance(raw, (str, bytes, bytearray, bool, int)):
             raw = [raw]
         values = [t for t in map(_tag_value_to_str, raw) if t is not None]
@@ -269,6 +275,49 @@ def _read_wav(path: Path, size: int) -> AudioMetadata:
     )
 
 
+def _read_aiff(path: Path, size: int) -> AudioMetadata:
+    """AIFF and AIFF-C PCM (integer or float). Tags come from the ``ID3 `` chunk."""
+    sf_info, sf_error = _try_soundfile_info(path)
+    if sf_info is None:
+        raise DecodeError(path, f"unable to parse AIFF header: {sf_error}")
+    subtype = sf_info.subtype
+    is_float = subtype in _SF_FLOAT_SUBTYPES
+    if not is_float and subtype not in _SF_PCM_BITS:
+        # AIFF-C can also carry u-law, A-law, IMA ADPCM and other lossy codecs.
+        raise UnsupportedFormatError(f"{path}: unsupported AIFF encoding {subtype}")
+    bits: int | None = None if is_float else _SF_PCM_BITS[subtype]
+
+    warnings: list[str] = []
+    audio = _open_mutagen(path, AIFF)
+    if audio is not None and audio.tags:
+        tags = _normalize_tags(audio.tags.items())
+    else:
+        tags = {}
+        if audio is None:
+            warnings.append("mutagen could not parse AIFF header; tags unavailable")
+
+    rate = sf_info.samplerate
+    # libsndfile clamps its frame count to the bytes present, so a cut-off file
+    # would look valid. Prefer the count the header declares (as WAV does);
+    # ``open_audio`` then reports any shortfall as a frame count mismatch.
+    frames = _frames_from_length(audio.info.length, rate) if audio is not None else sf_info.frames
+    return AudioMetadata(
+        path=path,
+        container=Container.AIFF,
+        codec=Codec.PCM,
+        sample_rate=rate,
+        channels=sf_info.channels,
+        bits_per_sample=bits,
+        sample_format=SampleFormat.FLOAT if is_float else SampleFormat.INT,
+        frames=frames,
+        duration_s=frames / rate if rate else 0.0,
+        file_size_bytes=size,
+        flac_md5=None,
+        tags=tags,
+        warnings=tuple(warnings),
+    )
+
+
 def _caf_format_id(path: Path) -> bytes | None:
     """Read the CAF ``desc`` chunk format ID (e.g. ``b"alac"``), if present."""
     with path.open("rb") as fh:
@@ -361,8 +410,8 @@ def read_metadata(path: Path) -> AudioMetadata:
     """Read stream properties and tags without decoding audio.
 
     The container comes from ``sniff_container``. FLAC, WAV, and MP4 are parsed
-    with mutagen; CAF and the WAV integer/float distinction use
-    ``soundfile.info``. Raises ``UnsupportedFormatError`` for non-ALAC CAF/MP4
+    with mutagen; CAF, AIFF and the WAV integer/float distinction use
+    ``soundfile.info`` (AIFF tags still come from mutagen). Raises ``UnsupportedFormatError`` for non-ALAC CAF/MP4
     and for unsupported bit depths, and ``DecodeError`` when the headers cannot
     be parsed. Stream values are the metadata parser's claims; reconciliation
     against decoder output happens when the audio is opened.
@@ -376,6 +425,8 @@ def read_metadata(path: Path) -> AudioMetadata:
         return _read_wav(path, size)
     if container == Container.CAF:
         return _read_caf(path, size)
+    if container == Container.AIFF:
+        return _read_aiff(path, size)
     return _read_mp4(path, size)
 
 

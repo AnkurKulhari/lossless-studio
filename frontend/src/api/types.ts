@@ -109,6 +109,8 @@ export interface AnalysisReport {
     cutoff_hz: number | null;
     confidence: number | null;
     nyquist_hz: number | null;
+    /** Set when the verdict comes from upsample detection (e.g. 44.1 kHz audio in a 96 kHz file). */
+    explanation?: string | null;
   };
 }
 
@@ -142,4 +144,44 @@ export interface BatchTagsResponse {
   updated: number;
   failed: number;
   results: { track_id: number; ok: boolean; error: string | null }[];
+}
+
+export interface LyricLine {
+  time_s: number | null;
+  text: string;
+}
+export interface LyricsBody {
+  kind: "synced" | "plain";
+  text: string;
+  lines: LyricLine[];
+}
+export interface LyricsOut {
+  track_id: number;
+  writable: boolean;
+  container: string;
+  lyrics: LyricsBody | null;
+}
+export interface LyricsLookupOut {
+  status: "found" | "not_found" | "instrumental";
+  searched_title: string;
+  searched_artist: string;
+  match: { lrclib_id: number; track_name: string; artist_name: string; album_name: string; duration_s: number } | null;
+  lyrics: LyricsBody | null;
+}
+export interface ArtworkFetchOut {
+  status: "present" | "applied" | "stored_only" | "not_found" | "skipped" | "unavailable";
+  album_id: number | null;
+  album_title: string | null;
+  cover_sha256: string | null;
+  source: "coverartarchive" | "itunes" | null;
+  applied: number;
+  failed: { track_id: number; error: string }[];
+  remembered: boolean;
+  message: string | null;
+}
+export interface ArtworkUndoOut {
+  removed: number;
+  skipped: number;
+  cover_cleared: boolean;
+  failed: { track_id: number; error: string }[];
 }

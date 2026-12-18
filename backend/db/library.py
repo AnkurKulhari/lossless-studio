@@ -271,6 +271,34 @@ class Library:
             "DELETE FROM albums WHERE NOT EXISTS (SELECT 1 FROM tracks WHERE album_id = albums.id)"
         )
 
+    def get_album(self, album_id: int) -> sqlite3.Row | None:
+        return self.db.connect().execute(
+            "SELECT id, title, album_artist, cover_sha256 FROM albums WHERE id = ?", (album_id,)
+        ).fetchone()
+
+    def album_track_ids(self, album_id: int) -> list[int]:
+        rows = self.db.connect().execute(
+            "SELECT id FROM tracks WHERE album_id = ? ORDER BY id", (album_id,)
+        ).fetchall()
+        return [r["id"] for r in rows]
+
+    def set_album_cover(self, album_id: int, cover: Cover) -> None:
+        with self.db.write() as conn:
+            conn.execute(
+                "UPDATE albums SET cover_art = ?, cover_mime = ?, cover_sha256 = ? WHERE id = ?",
+                (cover.data, cover.mime, cover.sha256, album_id),
+            )
+
+    def clear_album_cover_if(self, album_id: int, sha256: str) -> bool:
+        """Clear the album cover only when it is the image with hash ``sha256``."""
+        with self.db.write() as conn:
+            cur = conn.execute(
+                "UPDATE albums SET cover_art = NULL, cover_mime = NULL, cover_sha256 = NULL "
+                "WHERE id = ? AND cover_sha256 = ?",
+                (album_id, sha256),
+            )
+            return cur.rowcount > 0
+
     def get_album_cover(self, album_id: int) -> tuple[bytes, str, str] | None:
         """``(image bytes, mime type, sha256)`` or ``None`` when absent."""
         row = self.db.connect().execute(

@@ -302,6 +302,16 @@ def _build_part(kind, seconds, level_dbfs, freq, fs, channels, seed):
     return brickwall_lowpass(x, fs, freq) if kind == "lowpassed" else x
 
 
+def _is_scattered(r) -> bool:
+    """True when ``r`` came from the scattered-cliff rule instead of the clustered one."""
+    evidence = [s.cliff_hz for s in r.segments if s.cliff_hz is not None and s.cliff_hz < CFG.antialias_max_hz]
+    if r.verdict is not Verdict.LOSSY_SOURCE or not evidence:
+        return False
+    median = float(np.median(evidence))
+    clustered = sum(abs(c - median) <= CFG.cutoff_tolerance_hz for c in evidence) / len(r.segments)
+    return clustered < CFG.suspect_agreement
+
+
 @given(
     parts=st.lists(_part_spec(), min_size=1, max_size=5),
     fs=st.sampled_from([44_100, 48_000]),
@@ -349,6 +359,17 @@ def test_transcode_report_invariants_property(parts, fs, channels, seed):
         assert r.confidence == 0.0
     elif r.verdict is Verdict.AUTHENTIC_LOSSLESS:
         assert r.confidence == pytest.approx(1.0 - r.agreement)
+    elif _is_scattered(r):
+        # Cliffs that do not cluster: LOSSY_SOURCE from the scattered-cliff rule.
+        assert r.verdict is Verdict.LOSSY_SOURCE
+        cliffs = [s.cliff_hz for s in r.segments if s.cliff_hz is not None]
+        drops = [s.drop_db for s in r.segments if s.drop_db is not None]
+        assert r.agreement == pytest.approx(len(cliffs) / len(r.segments))
+        assert r.agreement >= CFG.scattered_agreement
+        assert max(cliffs) <= CFG.lossy_max_hz
+        assert r.cutoff_hz == pytest.approx(np.percentile(cliffs, CFG.scattered_percentile))
+        expected = min(1.0, max(0.0, r.agreement * float(np.median(drops)) / CFG.full_confidence_drop_db))
+        assert r.confidence == pytest.approx(expected)
     else:
         # Recompute agreement and confidence from the reported segments.
         limit = min(CFG.antialias_max_hz, CFG.antialias_nyquist_ratio * r.nyquist_hz)
@@ -416,3 +437,223 @@ def test_16khz_lowpassed_noise_simulating_128kbps_mp3_is_lossy_source():
     assert abs(r.cutoff_hz - 16_000.0) <= 300.0
     assert r.agreement >= CFG.lossy_agreement
     assert 0.0 < r.confidence <= 1.0
+
+
+# --- Upsampled CD-to-Hi-Res files (sample rate above 48 kHz) -----------------
+from scipy.signal import resample  # noqa: E402
+
+from backend.dsp.transcode import upsample_explanation  # noqa: E402
+from backend.tests.signals import piano_like  # noqa: E402
+
+UPSAMPLE_44 = "Upsampled from 44.1/48 kHz: no ultrasonic energy above 22.05 kHz"
+
+
+def _upsampled(src_fs: int, dst_fs: int, rms_dbfs: float, seed: int = 3, seconds: float = 8.0) -> DecodedAudio:
+    """A dithered 16-bit piano phrase at ``src_fs``, FFT-resampled to ``dst_fs`` and stored as 24-bit.
+
+    The FFT resampler is a perfect band limiter, like the high-quality resamplers
+    used to convert CD masters into Hi-Res containers.
+    """
+    x = piano_like(seconds, src_fs, rms_dbfs=rms_dbfs, seed=seed)
+    src = quantize(x, 16, seed=seed) / 32768.0
+    up = resample(src, round(src.shape[0] * dst_fs / src_fs), axis=0)
+    return DecodedAudio.from_pcm(quantize(up, 24, seed=seed), dst_fs, 24)
+
+
+@pytest.mark.parametrize("rms_dbfs", [-30.0, -45.0], ids=["piano", "quiet"])
+@pytest.mark.parametrize("dst_fs", [88_200, 96_000, 192_000])
+def test_cd_audio_in_hi_res_container_is_suspected_transcode(dst_fs, rms_dbfs):
+    r = detect_transcode(_upsampled(44_100, dst_fs, rms_dbfs))
+    assert r.verdict is Verdict.SUSPECTED_TRANSCODE
+    assert r.cutoff_hz == 22_050.0
+    assert r.explanation == UPSAMPLE_44
+    assert r.nyquist_hz == dst_fs / 2
+    assert r.agreement >= CFG.lossy_agreement
+    assert 0.5 < r.confidence <= 1.0
+
+
+def test_48khz_source_in_96khz_container_reports_24khz_cutoff():
+    r = detect_transcode(_upsampled(48_000, 96_000, -30.0))
+    assert r.verdict is Verdict.SUSPECTED_TRANSCODE
+    assert r.cutoff_hz == 24_000.0
+    assert r.explanation == "Upsampled from 44.1/48 kHz: no ultrasonic energy above 24 kHz"
+
+
+def test_upsample_report_is_json_safe_and_carries_explanation():
+    d = detect_transcode(_upsampled(44_100, 96_000, -30.0)).to_dict()
+    assert d["verdict"] == "SUSPECTED_TRANSCODE"
+    assert d["cutoff_hz"] == 22_050.0
+    assert d["explanation"] == UPSAMPLE_44
+    assert any(s["cliff_hz"] == 22_050.0 and s["drop_db"] > 25.0 for s in d["segments"])
+
+
+def test_upsample_band_levels_are_ordered_as_documented():
+    audio = _upsampled(44_100, 96_000, -30.0)
+    x = audio.float_samples[: CFG.segment_samples * 4]
+    from backend.dsp.transcode import _segment_power, upsample_stats
+
+    st = next(s for s in upsample_stats(_segment_power(x, CFG), 96_000, CFG) if s.edge_hz == 22_050.0)
+    assert st.ultra_p95_db < CFG.empty_abs_dbfs
+    assert st.audible_db - st.ultra_p95_db > CFG.empty_rel_db
+    assert st.ultra_mean_db <= st.ultra_p95_db + 3.0
+    assert st.shelf_db > st.ultra_p95_db + CFG.upsample_drop_db
+    assert st.drop_db >= CFG.upsample_drop_db
+
+
+def test_native_hi_res_with_ultrasonic_noise_is_authentic():
+    fs = 96_000
+    x = piano_like(8.0, fs, rms_dbfs=-30.0, seed=3)
+    x = x + white_noise(8.0, fs, rms_dbfs=-85.0, seed=4, channels=2)  # air up to 48 kHz
+    r = detect_transcode(DecodedAudio.from_pcm(quantize(x, 24, seed=3), fs, 24))
+    assert r.verdict is Verdict.AUTHENTIC_LOSSLESS
+    assert r.cutoff_hz is None and r.explanation is None
+
+
+def test_native_hi_res_with_flat_noise_floor_is_authentic():
+    """A floor with no step at 22.05 kHz is not an upsample, even though it is nearly empty."""
+    fs = 96_000
+    x = piano_like(8.0, fs, rms_dbfs=-30.0, seed=3)
+    x = x + white_noise(8.0, fs, rms_dbfs=-100.0, seed=4, channels=2)
+    r = detect_transcode(DecodedAudio.from_pcm(quantize(x, 24, seed=3), fs, 24))
+    assert r.verdict is Verdict.AUTHENTIC_LOSSLESS
+
+
+def test_strong_ultrasonic_tone_blocks_upsample_verdict():
+    """A narrowband 30 kHz tone sits in under 5 % of the ultrasonic bins, so only the band mean sees it."""
+    fs = 96_000
+    audio = _upsampled(44_100, fs, -30.0)
+    tone = sine(30_000.0, 10 ** (-60.0 / 20.0), audio.float_samples.shape[0] / fs, fs)
+    x = audio.float_samples + tone
+    r = detect_transcode(DecodedAudio.from_pcm(quantize(x, 24, seed=3), fs, 24))
+    assert r.verdict is Verdict.AUTHENTIC_LOSSLESS
+
+
+def test_audible_lowpass_in_hi_res_container_keeps_cliff_verdict():
+    fs = 96_000
+    x = brickwall_lowpass(white_noise(8.0, fs, rms_dbfs=-20.0, seed=3, channels=2), fs, 16_000.0)
+    r = detect_transcode(DecodedAudio.from_pcm(quantize(x, 24, seed=3), fs, 24))
+    assert r.verdict is Verdict.LOSSY_SOURCE
+    assert r.cutoff_hz is not None and abs(r.cutoff_hz - 16_000.0) <= 1_000.0
+    assert r.explanation is None
+
+
+def test_upsample_check_is_skipped_at_or_below_48khz():
+    """A 44.1 kHz file has no ultrasonic band to test."""
+    x = piano_like(8.0, FS, rms_dbfs=-30.0, seed=3)
+    r = detect_transcode(DecodedAudio.from_pcm(quantize(x, 16, seed=3), FS, 16))
+    assert r.verdict is Verdict.AUTHENTIC_LOSSLESS
+    assert r.explanation is None
+
+
+def test_too_short_upsample_is_inconclusive():
+    r = detect_transcode(_upsampled(44_100, 96_000, -30.0, seconds=1.0))
+    assert r.verdict is Verdict.INCONCLUSIVE
+
+
+@pytest.mark.parametrize(
+    "verdict,cutoff,nyquist,expected",
+    [
+        (Verdict.SUSPECTED_TRANSCODE, 22_050.0, 48_000.0, UPSAMPLE_44),
+        (Verdict.SUSPECTED_TRANSCODE, 24_000.0, 48_000.0, "Upsampled from 44.1/48 kHz: no ultrasonic energy above 24 kHz"),
+        ("SUSPECTED_TRANSCODE", 22_050.0, 48_000.0, UPSAMPLE_44),  # as stored in the database
+        (Verdict.SUSPECTED_TRANSCODE, 20_000.0, 22_050.0, None),
+        (Verdict.SUSPECTED_TRANSCODE, 22_050.0, 24_000.0, None),
+        (Verdict.LOSSY_SOURCE, 22_050.0, 48_000.0, None),
+        (Verdict.SUSPECTED_TRANSCODE, None, 48_000.0, None),
+    ],
+)
+def test_upsample_explanation(verdict, cutoff, nyquist, expected):
+    assert upsample_explanation(verdict, cutoff, nyquist) == expected
+
+
+# --- Lossy decodes whose band limit moves between Segments --------------------
+# A 128 kbps MP3 decoded into a 24-bit FLAC: the encoder low-pass sits near 16 kHz
+# but drifts between 13 and 16.5 kHz from passage to passage, and sparse low-level
+# spikes remain above it.
+
+SCATTERED = [16_500, 13_100, 13_400, 13_400, 13_400, 14_900, 13_800, 13_500]
+
+
+def test_scattered_mp3_cutoffs_are_lossy_source():
+    r = detect_transcode(_audio(SCATTERED))
+    assert r.verdict is Verdict.LOSSY_SOURCE
+    assert r.agreement == 1.0
+    # The track cutoff is the encoder's limit, not the median dip.
+    assert r.cutoff_hz is not None and 14_500 <= r.cutoff_hz <= 16_800
+    assert 0.5 < r.confidence <= 1.0
+
+
+def test_scattered_cutoffs_in_too_few_segments_stay_authentic():
+    r = detect_transcode(_audio(SCATTERED[:6] + [None, None]))  # 6 of 8 = 0.75 < 0.8
+    assert r.verdict is Verdict.AUTHENTIC_LOSSLESS
+    assert r.cutoff_hz is None
+
+
+def test_scattered_cutoffs_with_a_high_cliff_are_not_lossy_source():
+    """A cliff above 19.5 kHz is not clearly an encoder's, so the scattered rule does not apply."""
+    r = detect_transcode(_audio(SCATTERED[:7] + [20_000]))
+    assert r.verdict is not Verdict.LOSSY_SOURCE
+
+
+def _spiky_spectrum(tail_spike_db: float, spike_share: float, floor_db: float = -100.0) -> np.ndarray:
+    """dB spectrum at 44.1 kHz: -60 dB up to 16 kHz, then a floor with a share of bins lifted by ``tail_spike_db``."""
+    n = CFG.n_fft // 2 + 1
+    bin_hz = 44_100 / CFG.n_fft
+    s = np.full(n, -60.0)
+    k = int(16_000 / bin_hz)
+    s[k:] = floor_db
+    rng = np.random.default_rng(0)
+    spikes = rng.random(n - k) < spike_share
+    s[k:][spikes] += tail_spike_db
+    return s
+
+
+def test_cliff_tolerates_sparse_spikes_above_the_band_limit():
+    """Decoded MP3s leave low-level spikes in the empty band; a 40 dB cliff still counts."""
+    s = _spiky_spectrum(tail_spike_db=15.0, spike_share=0.2)
+    cliff, drop = find_cliff(s, 44_100 / CFG.n_fft, CFG)
+    assert cliff is not None and abs(cliff - 16_000) <= 300
+    assert drop >= 35.0
+
+
+def test_cliff_rejects_a_tail_that_recovers_most_of_the_drop():
+    s = _spiky_spectrum(tail_spike_db=32.0, spike_share=0.2)
+    assert find_cliff(s, 44_100 / CFG.n_fft, CFG) == (None, None)
+
+
+def _rolloff_48k_in_96k(seed: int = 3) -> DecodedAudio:
+    """A 48 kHz master with energy right up to a gradual anti-alias roll-off, stored at 96 kHz / 24-bit.
+
+    The high band is noise shaped like a measured 48 kHz master: about -75 dBFS per bin at
+    20 kHz, falling through -96 dB at 22.5 kHz and -122 dB at 23.5 kHz to nothing at 24 kHz.
+    The part above 22.5 kHz sits more than 45 dB under the audible band, so it reads as
+    "empty" there even though it is the source's own roll-off.
+    """
+    fs = 48_000
+    x = piano_like(8.0, fs, rms_dbfs=-20.0, seed=seed)  # loud, like a modern master
+    air = white_noise(8.0, fs, rms_dbfs=-37.0, seed=seed + 1, channels=2)
+    f = np.fft.rfftfreq(air.shape[0], 1 / fs)
+    knots_hz = [0, 18_000, 20_000, 22_000, 22_500, 23_000, 23_500, 23_900, 24_000]
+    knots_db = [-200, -200, 0, -15, -36, -50, -62, -100, -200]
+    gain = 10.0 ** (np.interp(f, knots_hz, knots_db) / 20.0)
+    air = np.fft.irfft(np.fft.rfft(air, axis=0) * gain[:, None], n=air.shape[0], axis=0)
+    src = quantize(x + air, 24, seed=seed) / 2**23
+    up = resample(src, src.shape[0] * 2, axis=0)
+    return DecodedAudio.from_pcm(quantize(up, 24, seed=seed), 96_000, 24)
+
+
+def test_48khz_source_with_gradual_rolloff_is_reported_at_24khz():
+    """The roll-off band reads as empty against the audible band, so some segments also pass the
+    22.05 kHz test. Edges are tried highest first so every segment votes for 24 kHz."""
+    r = detect_transcode(_rolloff_48k_in_96k())
+    assert r.verdict is Verdict.SUSPECTED_TRANSCODE
+    assert r.cutoff_hz == 24_000.0
+    assert r.agreement == 1.0
+    assert r.explanation == "Upsampled from 44.1/48 kHz: no ultrasonic energy above 24 kHz"
+
+
+def test_edge_order_matters_for_gradual_rolloff():
+    """Guards the ordering: trying 22.05 kHz first splits the votes and misses the file."""
+    wrong_order = TranscodeConfig(upsample_edges_hz=(22_050.0, 24_000.0))
+    assert detect_transcode(_rolloff_48k_in_96k(), wrong_order).verdict is Verdict.AUTHENTIC_LOSSLESS
+    assert TranscodeConfig().upsample_edges_hz == (24_000.0, 22_050.0)

@@ -5,7 +5,7 @@ import { paletteLut } from "./colormap";
 import { formatDb, formatHz, formatRemaining, formatSampleRate, formatSignedDb, formatSpec, formatTime } from "./format";
 import { dbToLinear, matchLoudness, volumeToGain } from "./loudness";
 import { buildTrackParams, EMPTY_FACETS } from "./query";
-import { isHiRes, qualityTier } from "./quality";
+import { isHiRes, qualityTier, TIER_LABEL } from "./quality";
 import { applyClick } from "./selection";
 import { decodeSpectrogram, findBin, freqTicks, renderPixels, sampleAt, timeTicks } from "./spectrogram";
 import { buildUpdate, commonValue, initialForm, validateField, TAG_FIELDS } from "./tags";
@@ -122,6 +122,14 @@ describe("quality tiers", () => {
   it("flags transcodes before resolution", () => {
     expect(qualityTier(track({ transcode_verdict: "LOSSY_SOURCE", bit_depth: 24, sample_rate: 96000 }))).toBe("transcode");
     expect(qualityTier(track({ transcode_verdict: "SUSPECTED_TRANSCODE" }))).toBe("transcode");
+  });
+  it("replaces the Hi-Res badge with the upsample warning for both flagged verdicts", () => {
+    for (const verdict of ["SUSPECTED_TRANSCODE", "LOSSY_SOURCE"] as const) {
+      const tier = qualityTier(track({ transcode_verdict: verdict, bit_depth: 24, sample_rate: 96000 }));
+      expect(tier).toBe("transcode");
+      expect(TIER_LABEL[tier]).toBe("Upsampled / Transcode");
+    }
+    expect(TIER_LABEL[qualityTier(track({ bit_depth: 24, sample_rate: 96000 }))]).toBe("Hi-Res Lossless");
   });
   it("separates hi-res from CD-quality lossless", () => {
     expect(qualityTier(track())).toBe("lossless");

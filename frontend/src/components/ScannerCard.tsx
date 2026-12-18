@@ -1,4 +1,4 @@
-import { FolderSearch, Loader2 } from "lucide-react";
+import { Loader2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError, api, SCAN_STREAM_URL } from "../api/client";
 import type { ScanJob, ScanStatus } from "../api/types";
@@ -126,10 +126,9 @@ export function ScannerCard() {
   const indeterminate = running && (!job || job.discovered === 0);
 
   return (
-    <form onSubmit={submit} className="rounded-xl border border-hairline bg-white/[0.04] p-3" aria-label="Folder scanner">
-      <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-white/50 uppercase">
-        <FolderSearch size={13} /> Folder Scanner
-      </div>
+    <form onSubmit={submit} aria-label="Folder scanner">
+      <h2 className="mb-1 flex h-6 items-center text-[14px] font-semibold">Folder scanner</h2>
+      <p className="mb-3 text-[12px] leading-snug text-white/45">Index and analyze every lossless file in a folder.</p>
       <div className="flex gap-1.5">
         <input
           value={path}
@@ -139,12 +138,12 @@ export function ScannerCard() {
           autoComplete="off"
           aria-label="Folder to scan"
           disabled={running}
-          className="min-w-0 flex-1 rounded-md border border-hairline bg-black/25 px-2 py-1 text-[12px] text-white/90 placeholder:text-white/30 disabled:opacity-50"
+          className="h-9 min-w-0 flex-1 rounded-xl bg-white/[0.06] px-3 text-[13px] text-white/90 placeholder:text-white/30 disabled:opacity-50"
         />
         <button
           type="submit"
           disabled={running || !path.trim()}
-          className="inline-flex shrink-0 items-center gap-1 rounded-md bg-accent px-2.5 text-[12px] font-semibold text-white transition enabled:hover:brightness-110 enabled:active:scale-95 disabled:opacity-40"
+          className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-white px-3.5 text-[13px] font-semibold text-black transition enabled:hover:bg-white/90 enabled:active:scale-95 disabled:opacity-40"
         >
           {running && <Loader2 size={12} className="animate-spin" />}
           Scan
@@ -162,7 +161,7 @@ export function ScannerCard() {
             className="h-1.5 overflow-hidden rounded-full bg-white/10"
           >
             <div
-              className={`h-full rounded-full bg-accent transition-[width] duration-300 ${indeterminate ? "skeleton w-full" : ""}`}
+              className={`h-full rounded-full bg-white transition-[width] duration-300 ${indeterminate ? "skeleton w-full" : ""}`}
               style={indeterminate ? undefined : { width: `${job.status === "completed" ? 100 : pct}%` }}
             />
           </div>

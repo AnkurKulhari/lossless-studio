@@ -7,6 +7,7 @@ holding values at their native bit depth, e.g. [-32768, 32767] for 16-bit.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import numpy as np
@@ -127,3 +128,42 @@ def patch_flac_md5(path: str | Path, digest: bytes) -> None:
             raise ValueError("not a FLAC file starting with 'fLaC'")
         f.seek(_FLAC_MD5_OFFSET)
         f.write(digest)
+
+
+def piano_like(
+    seconds: float,
+    fs: int,
+    rms_dbfs: float = -30.0,
+    seed: int = 0,
+    channels: int = 2,
+) -> np.ndarray:
+    """Return a synthetic piano phrase, float64, shape ``(frames, channels)``.
+
+    Every 0.4 s a note (C2-C6) starts, built from 16 slightly inharmonic partials
+    that decay exponentially (higher partials faster), so the spectrum is
+    harmonic, falls off with frequency, and has a sustained tail like a real
+    piano. Partials never exceed 16 kHz. The whole signal is scaled so its RMS
+    over all channels equals ``rms_dbfs``.
+    """
+    rng = np.random.default_rng(seed)
+    n = _num_frames(seconds, fs)
+    t = np.arange(n, dtype=np.float64) / fs
+    out = np.zeros((n, channels))
+    for onset in np.arange(0.0, seconds, 0.4):
+        f0 = 65.41 * 2.0 ** (rng.integers(0, 49) / 12.0)  # C2 .. C6
+        pan = rng.uniform(0.3, 0.7)
+        i0 = int(onset * fs)
+        tt = t[i0:] - onset
+        note = np.zeros_like(tt)
+        for k in range(1, 17):
+            f = f0 * k * math.sqrt(1.0 + 4e-4 * k * k)
+            if f > 16_000.0:
+                break
+            decay = 1.5 + 0.8 * k
+            note += (1.0 / k) * np.exp(-decay * tt) * np.sin(2.0 * np.pi * f * tt + rng.uniform(0, 2 * np.pi))
+        note *= np.minimum(1.0, tt / 0.003)  # 3 ms attack
+        for ch in range(channels):
+            gain = pan if ch == 0 else 1.0 - pan
+            out[i0:, ch] += gain * note
+    rms = math.sqrt(float(np.mean(out**2)))
+    return out / (rms if rms > 0 else 1.0) * 10.0 ** (rms_dbfs / 20.0)

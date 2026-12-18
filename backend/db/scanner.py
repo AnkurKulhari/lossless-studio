@@ -50,7 +50,7 @@ log = logging.getLogger(__name__)
 
 # The DSP reader identifies containers by magic bytes; extensions only decide
 # which files are worth opening.
-AUDIO_EXTENSIONS = frozenset({".flac", ".wav", ".wave", ".m4a", ".mp4", ".caf"})
+AUDIO_EXTENSIONS = frozenset({".flac", ".wav", ".wave", ".m4a", ".mp4", ".caf", ".aif", ".aiff", ".aifc"})
 _MAX_ERROR_CHARS = 2000
 _FPCALC_TIMEOUT_S = 60
 
