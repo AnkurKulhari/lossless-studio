@@ -1,0 +1,64 @@
+name: Build macOS DMGs
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build-mac:
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-26
+            target: aarch64-apple-darwin
+
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11" # match your pyproject.toml
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Freeze backend sidecar
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e . pyinstaller
+          pyinstaller --onefile \
+            --name "lossless-backend-${{ matrix.target }}" \
+            --exclude-module pytest \
+            --exclude-module tkinter \
+            --exclude-module matplotlib \
+            --exclude-module IPython \
+            backend/api/app.py
+          mkdir -p frontend/src-tauri/binaries
+          mv "dist/lossless-backend-${{ matrix.target }}" frontend/src-tauri/binaries/
+          chmod +x "frontend/src-tauri/binaries/lossless-backend-${{ matrix.target }}"
+
+      - name: Build Tauri DMG
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run tauri:build -- --target ${{ matrix.target }} --bundles dmg --config src-tauri/tauri.sidecar.conf.json
+
+      - name: Upload DMG to Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: frontend/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
