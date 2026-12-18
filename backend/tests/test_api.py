@@ -831,14 +831,13 @@ def test_invalid_batch_tag_requests_are_rejected(client, payload):
 # ---------------------------------------------------------------------------
 
 
-def test_stream_serves_the_whole_file_and_advertises_ranges(scanned, client, music):
-    data = (music / "rock" / "a.flac").read_bytes()
-    r = client.get(f"/api/tracks/{scanned['a.flac']['id']}/stream")
+def test_stream_serves_non_flac_files_unchanged_and_advertises_ranges(scanned, client, music):
+    data = (music / "jazz" / "c.wav").read_bytes()
+    r = client.get(f"/api/tracks/{scanned['c.wav']['id']}/stream")
     assert r.status_code == 200
     assert r.content == data
     assert r.headers["accept-ranges"] == "bytes"
-    assert r.headers["content-type"] == "audio/flac"
-    assert client.get(f"/api/tracks/{scanned['c.wav']['id']}/stream").headers["content-type"] == "audio/wav"
+    assert r.headers["content-type"] == "audio/wav"
 
 
 @pytest.mark.parametrize(
@@ -851,15 +850,13 @@ def test_stream_serves_the_whole_file_and_advertises_ranges(scanned, client, mus
     ],
 )
 def test_stream_honours_byte_ranges(scanned, client, music, header, start, end):
-    data = (music / "rock" / "a.flac").read_bytes()
+    data = (music / "jazz" / "c.wav").read_bytes()
     size = len(data)
     if start is None:  # suffix range: the last 512 bytes
         start, end = size - 512, size - 1
     elif end is None:
         end = size - 1
-
-    r = client.get(f"/api/tracks/{scanned['a.flac']['id']}/stream", headers={"Range": header})
-
+    r = client.get(f"/api/tracks/{scanned['c.wav']['id']}/stream", headers={"Range": header})
     assert r.status_code == 206
     assert r.headers["content-range"] == f"bytes {start}-{end}/{size}"
     assert int(r.headers["content-length"]) == end - start + 1
@@ -867,10 +864,67 @@ def test_stream_honours_byte_ranges(scanned, client, music, header, start, end):
 
 
 def test_stream_rejects_unsatisfiable_ranges(scanned, client, music):
-    size = (music / "rock" / "a.flac").stat().st_size
-    r = client.get(f"/api/tracks/{scanned['a.flac']['id']}/stream", headers={"Range": f"bytes={size + 10}-"})
+    size = (music / "jazz" / "c.wav").stat().st_size
+    r = client.get(f"/api/tracks/{scanned['c.wav']['id']}/stream", headers={"Range": f"bytes={size + 10}-"})
     assert r.status_code == 416
     assert r.headers["content-range"] == f"bytes */{size}"
+
+
+# FLAC is decoded to PCM WAV for the player, because WebKit seeks FLAC only approximately.
+
+
+@pytest.mark.parametrize("name", ["a.flac", "b.flac"])  # 16-bit/44.1 kHz and 24-bit/96 kHz
+def test_flac_streams_as_wav_with_the_exact_samples(scanned, client, music, name):
+    import io
+
+    import soundfile as sf
+
+    path = music / "rock" / name
+    r = client.get(f"/api/tracks/{scanned[name]['id']}/stream")
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "audio/wav"
+    assert r.headers["accept-ranges"] == "bytes"
+    assert int(r.headers["content-length"]) == len(r.content)
+    served, fs = sf.read(io.BytesIO(r.content), dtype="int32")
+    original, fs0 = sf.read(str(path), dtype="int32")
+    assert fs == fs0
+    assert sf.info(io.BytesIO(r.content)).subtype == sf.info(str(path)).subtype
+    np.testing.assert_array_equal(served, original)
+
+
+@pytest.mark.parametrize("name", ["a.flac", "b.flac"])
+def test_flac_wav_ranges_are_slices_of_the_whole_stream(scanned, client, name):
+    url = f"/api/tracks/{scanned[name]['id']}/stream"
+    full = client.get(url).content
+    size = len(full)
+    block = 4 if name == "a.flac" else 6  # stereo 16-bit / stereo 24-bit
+    for header, first, last in [
+        ("bytes=0-0", 0, 0),
+        ("bytes=0-43", 0, 43),  # the header alone
+        ("bytes=40-49", 40, 49),  # header and the first samples
+        (f"bytes={44 + block * 1000 + 1}-{44 + block * 5000 + 2}", 44 + block * 1000 + 1, 44 + block * 5000 + 2),  # mid-frame edges
+        (f"bytes={size // 2}-", size // 2, size - 1),
+        ("bytes=-7", size - 7, size - 1),
+    ]:
+        r = client.get(url, headers={"Range": header})
+        assert r.status_code == 206, header
+        assert r.headers["content-range"] == f"bytes {first}-{last}/{size}", header
+        assert r.content == full[first : last + 1], header
+
+
+def test_flac_wav_rejects_unsatisfiable_ranges(scanned, client):
+    url = f"/api/tracks/{scanned['a.flac']['id']}/stream"
+    size = len(client.get(url).content)
+    r = client.get(url, headers={"Range": f"bytes={size}-"})
+    assert r.status_code == 416
+    assert r.headers["content-range"] == f"bytes */{size}"
+
+
+def test_flac_file_on_disk_is_not_changed_by_streaming(scanned, client, music):
+    path = music / "rock" / "a.flac"
+    before = path.read_bytes()
+    client.get(f"/api/tracks/{scanned['a.flac']['id']}/stream", headers={"Range": "bytes=1000-"})
+    assert path.read_bytes() == before
 
 
 def test_stream_404_when_the_file_is_gone(scanned, client, music):

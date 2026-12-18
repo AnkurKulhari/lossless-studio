@@ -3,13 +3,19 @@ import { AudioEngine } from "./engine";
 
 class FakeParam {
   value = 0;
+  /** Automation calls in order, e.g. "cancel", "set 0.5", "target 0 0.004". */
+  calls: string[] = [];
   setValueAtTime(v: number) {
     this.value = v;
+    this.calls.push(`set ${v}`);
   }
-  setTargetAtTime(v: number) {
+  setTargetAtTime(v: number, _start: number, tc: number) {
     this.value = v;
+    this.calls.push(`target ${v} ${tc}`);
   }
-  cancelScheduledValues() {}
+  cancelScheduledValues() {
+    this.calls.push("cancel");
+  }
 }
 class FakeGain {
   gain = new FakeParam();
@@ -118,7 +124,10 @@ describe("A/B comparison", () => {
     await engine.play();
     expect(el(0).paused).toBe(false);
     expect(el(1).paused).toBe(false);
+    vi.useFakeTimers();
     engine.seek(30);
+    expect(engine.getCurrentTime()).toBe(30); // reported at once, before the elements move
+    vi.advanceTimersByTime(20);
     expect([el(0).currentTime, el(1).currentTime]).toEqual([30, 30]);
     engine.pause();
     expect([el(0).paused, el(1).paused]).toEqual([true, true]);
@@ -214,5 +223,85 @@ describe("gapless handoff", () => {
     el(0).dispatchEvent(new Event("ended"));
     expect(ended).toHaveBeenCalledWith(1);
     expect(engine.getState().playing).toBe(false);
+  });
+});
+
+/** The master volume node, read through the engine's private state. */
+const master = () => (engine as unknown as { master: FakeGain }).master.gain;
+
+describe("click-free volume and seeking", () => {
+  it("ramps volume changes instead of stepping the gain", async () => {
+    await engine.load(1, { autoplay: true });
+    master().calls = [];
+    engine.setVolume(0.5);
+    expect(master().calls).toEqual(["cancel", expect.stringMatching(/^set /), expect.stringMatching(/^target .* 0\.015$/)]);
+  });
+
+  it("fades out before a seek and back in when the element reports seeked", async () => {
+    vi.useFakeTimers();
+    await engine.load(1, { autoplay: true });
+    const before = master().value;
+    engine.seek(42);
+    expect(master().value).toBe(0); // fading out
+    expect(el(0).currentTime).toBe(0); // the jump waits for the fade
+    vi.advanceTimersByTime(20);
+    expect(el(0).currentTime).toBe(42);
+    expect(master().value).toBe(0); // still silent until the element has landed
+    el(0).dispatchEvent(new Event("seeked"));
+    expect(master().value).toBeCloseTo(before, 6);
+  });
+
+  it("merges seeks that arrive during the fade and applies only the last one", async () => {
+    vi.useFakeTimers();
+    await engine.load(1, { autoplay: true });
+    engine.seek(10);
+    engine.seek(20);
+    engine.seek(30);
+    vi.advanceTimersByTime(20);
+    expect(el(0).currentTime).toBe(30);
+  });
+
+  it("restores the volume even if seeked never arrives", async () => {
+    vi.useFakeTimers();
+    await engine.load(1, { autoplay: true });
+    const before = master().value;
+    engine.seek(5);
+    vi.advanceTimersByTime(1000);
+    expect(master().value).toBeCloseTo(before, 6);
+    expect(engine.getCurrentTime()).toBe(5);
+  });
+
+  it("applies a volume change made during the fade once the fade ends", async () => {
+    vi.useFakeTimers();
+    await engine.load(1, { autoplay: true });
+    engine.seek(5);
+    engine.setVolume(0.25);
+    expect(master().value).toBe(0);
+    vi.advanceTimersByTime(20);
+    el(0).dispatchEvent(new Event("seeked"));
+    const restored = master().value;
+    expect(restored).toBeGreaterThan(0);
+    engine.setVolume(0.25); // already at the 0.25 level, so nothing moves
+    expect(master().value).toBe(restored);
+  });
+
+  it("seeks a paused track at once, with no fade", async () => {
+    await engine.load(1, { autoplay: false });
+    const before = master().value;
+    engine.seek(12);
+    expect(el(0).currentTime).toBe(12);
+    expect(master().value).toBe(before);
+  });
+
+  it("tells seek listeners the new time when the seek is requested and when it lands", async () => {
+    vi.useFakeTimers();
+    await engine.load(1, { autoplay: true });
+    const heard: number[] = [];
+    engine.onSeek((t) => heard.push(t));
+    engine.seek(42);
+    expect(heard).toEqual([42]);
+    vi.advanceTimersByTime(20);
+    el(0).dispatchEvent(new Event("seeked"));
+    expect(heard).toEqual([42, 42]);
   });
 });

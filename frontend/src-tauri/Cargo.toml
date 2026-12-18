@@ -1,0 +1,22 @@
+[package]
+name = "lossless-studio"
+version = "0.1.0"
+description = "Lossless Studio desktop app: the React UI in a native window, with the local FastAPI backend started and stopped for you."
+authors = ["Ankur Kulhari"]
+license = ""
+repository = ""
+edition = "2024"
+rust-version = "1.92"
+
+[lib]
+name = "lossless_studio_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.8.1", features = [] }
+
+[dependencies]
+tauri = { version = "2.13.1", features = [] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

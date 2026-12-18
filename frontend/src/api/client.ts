@@ -11,6 +11,14 @@ import type {
   TrackPage,
 } from "./types";
 
+/**
+ * In the browser and in `tauri dev`, the page is served by Vite, which proxies `/api` to the
+ * backend, so URLs stay relative. A packaged desktop app serves the UI from `tauri://localhost`
+ * (`tauri.localhost` on Windows), so it must call the local backend directly.
+ */
+export const API_BASE =
+  location.protocol === "tauri:" || location.hostname === "tauri.localhost" ? "http://127.0.0.1:8000" : "";
+
 export class ApiError extends Error {
   readonly status: number;
   constructor(message: string, status: number) {
@@ -44,7 +52,7 @@ export function describeDetail(detail: unknown, fallback: string): string {
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(url, init);
+    res = await fetch(API_BASE + url, init);
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") throw err;
     throw new ApiError("Cannot reach the Lossless Studio backend at 127.0.0.1:8000.", 0);
@@ -115,6 +123,6 @@ export const api = {
 };
 
 export const coverUrl = (albumId: number, version?: string): string =>
-  `/api/albums/${albumId}/cover${version ? `?v=${encodeURIComponent(version)}` : ""}`;
-export const streamUrl = (trackId: number): string => `/api/tracks/${trackId}/stream`;
-export const SCAN_STREAM_URL = "/api/scan/status?stream=true";
+  `${API_BASE}/api/albums/${albumId}/cover${version ? `?v=${encodeURIComponent(version)}` : ""}`;
+export const streamUrl = (trackId: number): string => `${API_BASE}/api/tracks/${trackId}/stream`;
+export const SCAN_STREAM_URL = `${API_BASE}/api/scan/status?stream=true`;

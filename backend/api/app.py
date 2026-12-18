@@ -27,7 +27,13 @@ from backend.db import Database, Library, Scanner
 
 # The Vite dev server. In dev it proxies /api (same-origin), so CORS only matters
 # when the page talks to the API directly.
-DEV_ORIGINS = ["http://localhost:5173"]
+DEV_ORIGINS = [
+    "http://localhost:5173",
+    # The packaged desktop app serves its UI from these origins and calls this API directly.
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+]
 
 
 def default_db_path() -> Path:

@@ -21,6 +21,7 @@ from backend.api.schemas import (
     TrackOut,
     TrackPage,
 )
+from backend.api.pcm_stream import RangeNotSatisfiable, iter_bytes, parse_range, pcm_source
 from backend.api.state import AppState
 from backend.db import ScanBusyError, ScanRootError, batch_edit_tags
 from backend.db.models import SORT_COLUMNS, JobStatus, ScanJob, TrackQuery
@@ -210,15 +211,33 @@ def track_spectrogram(track_id: int, state: State) -> dict[str, Any]:
     return spectrogram
 
 
-@router.get("/tracks/{track_id}/stream")
-def track_stream(track_id: int, state: State) -> FileResponse:
-    """Serve the audio file with HTTP Range support for seeking in the player."""
+@router.get("/tracks/{track_id}/stream", response_model=None)
+def track_stream(track_id: int, state: State, request: Request) -> Response:
+    """Serve the audio with HTTP Range support for seeking in the player.
+
+    FLAC is sent as PCM WAV decoded on the fly (see ``backend/api/pcm_stream.py``): WebKit seeks
+    FLAC streams only approximately, which desynchronizes lyrics. Other formats are sent as is.
+    """
     track = _require_track(state, track_id)
     path = track["file_path"]
     if not os.path.isfile(path):
         raise HTTPException(404, "audio file is missing from disk")
-    media_type = _AUDIO_MIME.get(os.path.splitext(path)[1].lower(), "application/octet-stream")
-    return FileResponse(path, media_type=media_type)
+    src = pcm_source(Path(path))
+    if src is None:
+        media_type = _AUDIO_MIME.get(os.path.splitext(path)[1].lower(), "application/octet-stream")
+        return FileResponse(path, media_type=media_type)
+    headers = {"Accept-Ranges": "bytes", "Cache-Control": "no-cache"}
+    try:
+        span = parse_range(request.headers.get("range"), src.size)
+    except RangeNotSatisfiable:
+        return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{src.size}"})
+    first, last = span if span else (0, src.size - 1)
+    headers["Content-Length"] = str(last - first + 1)
+    if span:
+        headers["Content-Range"] = f"bytes {first}-{last}/{src.size}"
+    return StreamingResponse(
+        iter_bytes(src, first, last), status_code=206 if span else 200, media_type="audio/wav", headers=headers
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -56,6 +56,8 @@ export default function App() {
   useShortcuts();
   return (
     <div className="app-backdrop flex h-full text-white">
+      {/* Drag handle for the desktop app's overlay title bar (see index.css); absent in browsers. */}
+      <div data-tauri-drag-region className="tauri-drag fixed inset-x-0 top-0 z-30 hidden h-8" />
       <Rail />
       <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
         <Library />

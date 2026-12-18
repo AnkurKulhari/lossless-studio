@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Keyboar
 import { api, coverUrl } from "../api/client";
 import type { LyricsBody, LyricsLookupOut, LyricsOut, Track } from "../api/types";
 import { engine as audioEngine } from "../audio/engine";
-import { useEngine, usePlayhead } from "../audio/hooks";
+import { useActiveLine, useEngine, usePlayhead } from "../audio/hooks";
 import { activeLineIndex } from "../lib/lyrics";
 import { basename, formatRemaining, formatTime } from "../lib/format";
 import { formatQualityLine, trackArtist, trackTitle } from "../lib/quality";
@@ -25,10 +25,13 @@ const ACTIVE_LINE_AT = 0.22; // the active lyric sits this far down the lyrics c
 
 const reducedMotion = () => typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-/** Transform that maps element rect `to` onto rect `from` (FLIP), anchored at the top-left corner. */
-function flipFrom(from: DOMRect, to: DOMRect): string {
+/**
+ * Transform that maps element rect `to` onto rect `from` (FLIP), anchored at the top-left corner.
+ * `offsetY` is added to the vertical move (to cancel a parent's own slide).
+ */
+function flipFrom(from: DOMRect, to: DOMRect, offsetY = 0): string {
   const s = from.width / to.width;
-  return `translate3d(${from.left - to.left}px, ${from.top - to.top}px, 0) scale(${s})`;
+  return `translate3d(${from.left - to.left}px, ${from.top - to.top + offsetY}px, 0) scale(${s})`;
 }
 
 function errorText(err: unknown): string {
@@ -42,6 +45,23 @@ function errorText(err: unknown): string {
 export function NowPlaying() {
   const open = useUi((s) => s.nowPlayingOpen);
   const track = usePlayer((s) => s.nowPlaying);
+  const albumId = track?.album_id ?? null;
+  const version = useCovers((s) => (albumId === null ? undefined : s.versions[albumId]));
+  const trackId = track?.id ?? null;
+  useEffect(() => {
+    if (trackId !== null) void loadLyrics(trackId).catch(() => {});
+  }, [trackId]);
+  useEffect(() => {
+    if (albumId === null || version === "none") return;
+    const url = coverUrl(albumId, version);
+    void prepareBackdrop(url);
+    // Decode the full-size cover now: decoding it on first display stalled the opening animation.
+    const img = new Image();
+    img.src = url;
+    img.decode?.().catch(() => {});
+    warmCovers.add(img); // keep it referenced so the decoded image stays in memory
+    if (warmCovers.size > 3) warmCovers.delete(warmCovers.values().next().value!);
+  }, [albumId, version]);
   if (!open || !track) return null;
   return <NowPlayingView track={track} />;
 }
@@ -54,31 +74,70 @@ function NowPlayingView({ track }: { track: Track }) {
   const lyricsBox = useLyricsBox(rootRef);
 
   /**
-   * Open and close use only transform and opacity, so the compositor runs them without
-   * repainting: the backdrop fades, the artwork flies out of the mini player's cover (FLIP),
-   * and the rest of the content rises 24 px while fading in.
+   * Open slides the view up from the bottom while the artwork grows out of the mini player's
+   * cover; close plays it backwards, so the artwork lands on the mini player. Only transforms
+   * move: fading the whole view's opacity made WebKit redraw it off-screen on every frame.
    */
   const animate = useCallback((dir: "in" | "out"): Animation | null => {
     const root = rootRef.current;
     if (!root || typeof root.animate !== "function") return null;
     const duration = dir === "in" ? OPEN_MS : CLOSE_MS;
+    // Opening holds the start frame through each delay and then lets go; closing holds the end
+    // frame until the view unmounts.
     const opts = (extra: KeyframeAnimationOptions = {}): KeyframeAnimationOptions => ({
-      duration, easing: EASE, fill: "both", direction: dir === "in" ? "normal" : "reverse", ...extra,
+      duration, easing: EASE, fill: dir === "in" ? "backwards" : "forwards", direction: dir === "in" ? "normal" : "reverse", ...extra,
     });
+    // `np-animating` pauses the background drift and drops the artwork's frosted volume strip
+    // (index.css), so nothing but the moving layers changes while the view moves.
+    root.classList.add("np-animating");
     if (reducedMotion()) return root.animate([{ opacity: 0 }, { opacity: 1 }], opts({ duration: FADE_MS, easing: "linear" }));
+    const dy = root.offsetHeight;
     const art = root.querySelector<HTMLElement>("[data-np-art]");
     const mini = document.getElementById("mini-player-cover");
-    if (art && mini) art.animate([{ transform: flipFrom(mini.getBoundingClientRect(), art.getBoundingClientRect()) }, { transform: "none" }], opts());
-    root.querySelectorAll<HTMLElement>("[data-np-rise]").forEach((el) =>
-      el.animate([{ opacity: 0, transform: "translate3d(0, 24px, 0)" }, { opacity: 1, transform: "none" }], opts({ delay: dir === "in" ? 60 : 0 })),
-    );
-    // The page fades in over the first half; on close it holds, then fades as the art lands.
-    return root.animate([{ opacity: 0 }, { opacity: 1, offset: 0.5 }, { opacity: 1 }], opts({ easing: "linear" }));
+    if (art && mini) {
+      // The artwork rides on the sliding view, so its own motion subtracts the slide: with the same
+      // duration and easing, the two add up to a straight path between the two covers.
+      art.animate([{ transform: flipFrom(mini.getBoundingClientRect(), art.getBoundingClientRect(), -dy) }, { transform: "none" }], opts());
+    }
+    if (dir === "in") {
+      root.querySelectorAll<HTMLElement>("[data-np-rise]").forEach((el) =>
+        el.animate([{ opacity: 0, transform: "translate3d(0, 24px, 0)" }, { opacity: 1, transform: "none" }], opts({ delay: 60 })),
+      );
+    }
+    return root.animate([{ transform: `translate3d(0, ${dy}px, 0)` }, { transform: "none" }], opts());
   }, []);
 
+  const [opened, setOpened] = useState(false);
   useLayoutEffect(() => {
-    rootRef.current?.focus({ preventScroll: true });
-    animate("in");
+    const root = rootRef.current;
+    if (!root) return;
+    root.focus({ preventScroll: true });
+    // Mounting the view (layout, images, the lyrics request) makes its first frame slow. Hold it
+    // invisible for that frame and start the animation on the next one, so the slow frame is not
+    // part of the animation and every frame of the transition is a cheap composite.
+    root.style.opacity = "0";
+    let f1 = 0;
+    let f2 = 0;
+    let live = true;
+    f1 = requestAnimationFrame(() => {
+      f2 = requestAnimationFrame(() => {
+        if (!live) return;
+        root.style.opacity = "";
+        const anim = animate("in");
+        const done = () => {
+          if (!live) return;
+          root.classList.remove("np-animating");
+          setOpened(true);
+        };
+        if (anim) anim.onfinish = done;
+        else done();
+      });
+    });
+    return () => {
+      live = false;
+      cancelAnimationFrame(f1);
+      cancelAnimationFrame(f2);
+    };
   }, [animate]);
 
   const close = useCallback(() => {
@@ -130,12 +189,12 @@ function NowPlayingView({ track }: { track: Track }) {
       aria-label="Now Playing"
       tabIndex={-1}
       onKeyDown={trapTab}
-      className="fixed inset-0 z-50 bg-[#0d0d0d] text-white outline-none [will-change:opacity]"
+      className="np-root fixed inset-0 z-50 bg-[#0d0d0d] text-white outline-none [will-change:transform]"
     >
       <div className="absolute inset-2.5 overflow-hidden rounded-[28px] bg-canvas ring-1 ring-white/[0.06]">
-        <Backdrop albumId={track.album_id} />
+        <Backdrop albumId={track.album_id} deferred={!opened} />
         <div className="relative flex h-full flex-col">
-          <div data-np-rise className="flex h-16 shrink-0 items-center justify-between px-6">
+          <div data-np-rise data-tauri-drag-region className="np-top flex h-16 shrink-0 items-center justify-between px-6">
             <button
               type="button"
               onClick={close}
@@ -193,11 +252,13 @@ function useLyricsBox(rootRef: RefObject<HTMLDivElement | null>): { top: number;
       const art = root.querySelector<HTMLElement>("[data-np-art]");
       const bar = root.querySelector<HTMLElement>("[data-np-progress]");
       const column = root.querySelector<HTMLElement>("[data-np-art]")?.closest("section")?.nextElementSibling as HTMLElement | null;
-      if (!art || !bar || !column || window.innerWidth < 960) return setBox(null);
+      if (!art || !bar || !column || window.innerWidth < 960) return setBox((cur) => (cur === null ? cur : null));
       // offsetTop-based, so the measurement ignores the running open animation's transforms.
       const top = offsetWithin(art, column.offsetParent as HTMLElement) - column.offsetTop;
       const bottom = offsetWithin(bar, column.offsetParent as HTMLElement) + bar.offsetHeight - column.offsetTop;
-      setBox({ top: Math.max(0, top), height: Math.max(120, bottom - top) });
+      const next = { top: Math.max(0, top), height: Math.max(120, bottom - top) };
+      // ResizeObserver also fires on mount; skip re-rendering the view when nothing moved.
+      setBox((cur) => (cur && cur.top === next.top && cur.height === next.height ? cur : next));
     };
     measure();
     const ro = new ResizeObserver(measure);
@@ -219,56 +280,257 @@ function offsetWithin(el: HTMLElement, ancestor: HTMLElement): number {
   return y;
 }
 
+/** Embedded lyrics per track, fetched when a track starts so opening the view never waits for them. */
+const lyricsCache = new Map<number, LyricsOut>();
+const lyricsPending = new Map<number, Promise<LyricsOut>>();
+
+function loadLyrics(trackId: number, signal?: AbortSignal): Promise<LyricsOut> {
+  const cached = lyricsCache.get(trackId);
+  if (cached) return Promise.resolve(cached);
+  let pending = lyricsPending.get(trackId);
+  if (!pending) {
+    pending = api
+      .lyrics(trackId)
+      .then((data) => {
+        lyricsCache.set(trackId, data);
+        if (lyricsCache.size > 20) lyricsCache.delete(lyricsCache.keys().next().value!);
+        return data;
+      })
+      .finally(() => lyricsPending.delete(trackId));
+    lyricsPending.set(trackId, pending);
+  }
+  if (!signal) return pending;
+  return new Promise((resolve, reject) => {
+    signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+    pending.then(resolve, reject);
+  });
+}
+
+/** The last few covers decoded ahead of opening the view. */
+const warmCovers = new Set<HTMLImageElement>();
+
+/** Backdrop images by cover URL, so reopening the view never redraws them mid-transition. */
+const backdropCache = new Map<string, string>();
+const backdropPending = new Map<string, Promise<string | null>>();
+
+/** Build (once) and cache the backdrop for a cover URL. */
+function prepareBackdrop(key: string): Promise<string | null> {
+  const cached = backdropCache.get(key);
+  if (cached) return Promise.resolve(cached);
+  let pending = backdropPending.get(key);
+  if (!pending) {
+    pending = new Promise<string | null>((resolve) => {
+      const img = new Image();
+      img.decoding = "async";
+      img.crossOrigin = "anonymous"; // reading pixels back from a cross-origin cover needs CORS (desktop app)
+      img.onload = () => {
+        const url = renderBackdrop(img);
+        if (url) backdropCache.set(key, url);
+        resolve(url);
+      };
+      img.onerror = () => resolve(null);
+      img.src = key;
+    }).finally(() => backdropPending.delete(key));
+    backdropPending.set(key, pending);
+  }
+  return pending;
+}
+
+/** The cover reduced to 10 x 10 px, saturated and darkened, as a data URL. */
+function renderBackdrop(img: HTMLImageElement): string | null {
+  const size = 10;
+  const c = document.createElement("canvas");
+  c.width = c.height = size;
+  const ctx = c.getContext("2d");
+  if (!ctx) return null;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(img, 0, 0, size, size);
+  // Saturation is baked into these 100 pixels instead of using a CSS filter on screen-sized layers.
+  const px = ctx.getImageData(0, 0, size, size);
+  const d = px.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const l = 0.2126 * d[i]! + 0.7152 * d[i + 1]! + 0.0722 * d[i + 2]!;
+    for (let k = 0; k < 3; k++) d[i + k] = Math.max(0, Math.min(255, l + (d[i + k]! - l) * 1.35));
+  }
+  ctx.putImageData(px, 0, 0);
+  // Darken so white text keeps > 7:1 over the brightest artwork.
+  ctx.fillStyle = "rgba(0, 0, 0, 0.45)";
+  ctx.fillRect(0, 0, size, size);
+  return c.toDataURL();
+}
+
+// --- animated background ------------------------------------------------------
+
+/** Backing size of the background canvas (the long side); the GPU scales it up to the window. */
+const BG_RES = 96;
+/** The drift is very slow, so 15 redraws a second are plenty. */
+const BG_FRAME_MS = 1000 / 15;
+
+/** A soft round "color field": the cover, faded out from 35 % of its radius to the edge. */
+function blobSprite(img: CanvasImageSource): HTMLCanvasElement {
+  const n = 64;
+  const c = document.createElement("canvas");
+  c.width = c.height = n;
+  const ctx = c.getContext("2d")!;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(img, 0, 0, n, n);
+  const g = ctx.createRadialGradient(n / 2, n / 2, 0, n / 2, n / 2, n / 2);
+  g.addColorStop(0.35, "rgba(0,0,0,1)");
+  g.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.globalCompositeOperation = "destination-in";
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, n, n);
+  return c;
+}
+
+/** 0..1..0 over `period` seconds with ease-in-out, like an `alternate` CSS animation. */
+const swing = (t: number, period: number) => {
+  const p = (t / period) % 2;
+  const x = p > 1 ? 2 - p : p;
+  return 0.5 - 0.5 * Math.cos(Math.PI * x);
+};
+const mix = (a: number, b: number, k: number) => a + (b - a) * k;
+
 /**
- * Apple Music style background. The cover is reduced to a 10 px image, which leaves only its
- * colors; scaled up, it turns into smooth gradients. A static copy fills the whole screen,
- * so no corner is ever empty, and three soft-edged color fields (one per corner region) drift
- * very slowly over it. Only transforms animate, so it costs nothing per frame.
+ * Draw one frame of the background into `ctx` (size `w` x `h` canvas px for a `vw` x `vh` view):
+ * the cover flipped across the whole view, three slowly drifting color fields over it, then 30 %
+ * black. Geometry is in viewport units, as the CSS version had it.
  */
-function Backdrop({ albumId }: { albumId: number | null }) {
+function drawBackdrop(ctx: CanvasRenderingContext2D, base: HTMLImageElement, blob: HTMLCanvasElement, w: number, h: number, vw: number, vh: number, t: number) {
+  const k = w / vw;
+  const VW = vw / 100;
+  const VH = vh / 100;
+  const VMAX = Math.max(vw, vh) / 100;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1;
+  ctx.imageSmoothingEnabled = true;
+  ctx.clearRect(0, 0, w, h);
+  // Base: 10 % bleed on every side, mirrored, covering the view.
+  const bw = vw * 1.2;
+  const bh = vh * 1.2;
+  const side = Math.max(bw, bh);
+  ctx.save();
+  ctx.scale(-k, k);
+  ctx.drawImage(base, -(vw / 2) - side / 2, vh / 2 - side / 2, side, side);
+  ctx.restore();
+  const field = (x: number, y: number, size: number, tx: number, ty: number, rotDeg: number, scale: number, alpha: number) => {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.scale(k, k);
+    ctx.translate(x + size / 2 + tx, y + size / 2 + ty);
+    ctx.rotate((rotDeg * Math.PI) / 180);
+    ctx.scale(scale, scale);
+    ctx.drawImage(blob, -size / 2, -size / 2, size, size);
+    ctx.restore();
+  };
+  // Field A: top left, drifting down-right (70 s).
+  const a = swing(t, 70);
+  field(-20 * VMAX, -25 * VMAX, 90 * VMAX, mix(0, 12 * VW, a), mix(0, 8 * VH, a), mix(0, 40, a), mix(1, 1.15, a), 1);
+  // Field B: bottom right, drifting up-left (85 s).
+  const b = swing(t, 85);
+  const sb = 100 * VMAX;
+  field(vw + 25 * VMAX - sb, vh + 30 * VMAX - sb, sb, mix(0, -10 * VW, b), mix(0, -10 * VH, b), mix(180, 130, b), mix(1.1, 0.95, b), 1);
+  // Field C: centre, wandering (95 s), 60 % opacity.
+  const c = swing(t, 95);
+  field(35 * VW, 30 * VH, 60 * VMAX, mix(-8 * VW, 10 * VW, c), mix(6 * VH, -8 * VH, c), mix(0, -60, c), 1, 0.6);
+  ctx.globalAlpha = 1;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = "rgba(0,0,0,0.3)";
+  ctx.fillRect(0, 0, w, h);
+}
+
+/**
+ * Apple Music style background, drawn into one tiny canvas that the GPU stretches over the view.
+ * The cover reduced to a few pixels leaves only its colors, and scaling it up turns them into
+ * smooth gradients. Earlier versions used four screen-sized CSS layers (three masked and
+ * animating); compositing those is what stalled the open and close transitions on WebKit. Now
+ * the transition has a single small texture to move, and the drift pauses while it runs.
+ *
+ * While the view is still opening (`deferred`), a backdrop that is not cached yet is not mounted.
+ */
+function Backdrop({ albumId, deferred }: { albumId: number | null; deferred: boolean }) {
   const version = useCovers((s) => (albumId === null ? undefined : s.versions[albumId]));
-  const [src, setSrc] = useState<string | null>(null);
+  const key = albumId === null || version === "none" ? null : coverUrl(albumId, version);
+  const [src, setSrc] = useState<string | null>(() => (key ? (backdropCache.get(key) ?? null) : null));
+  const [fresh, setFresh] = useState(false);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
+    if (!key) return setSrc(null);
+    const cached = backdropCache.get(key);
+    if (cached) return setSrc(cached);
     setSrc(null);
-    if (albumId === null || version === "none") return;
     let live = true;
-    const img = new Image();
-    img.decoding = "async";
-    img.onload = () => {
-      if (!live) return;
-      const size = 10;
-      const c = document.createElement("canvas");
-      c.width = c.height = size;
-      const ctx = c.getContext("2d");
-      if (!ctx) return;
-      ctx.imageSmoothingQuality = "high";
-      ctx.drawImage(img, 0, 0, size, size);
-      // Darken so white text keeps > 7:1 over the brightest artwork.
-      ctx.fillStyle = "rgba(0, 0, 0, 0.45)";
-      ctx.fillRect(0, 0, size, size);
-      setSrc(c.toDataURL());
-    };
-    img.src = coverUrl(albumId, version);
+    void prepareBackdrop(key).then((url) => {
+      if (!live || !url) return;
+      setFresh(true);
+      setSrc(url);
+    });
     return () => {
       live = false;
     };
-  }, [albumId, version]);
-  if (!src) return null;
-  const url = { backgroundImage: `url(${src})` };
-  const field =
-    "np-bg-layer absolute aspect-square rounded-full bg-cover [mask-image:radial-gradient(closest-side,#000_35%,transparent)] [will-change:transform]";
+  }, [key]);
+
+  const mounted = !!src && !(deferred && fresh);
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!mounted || !canvas || !src) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    let frame = 0;
+    let live = true;
+    let last = -Infinity;
+    const started = performance.now() - 20_000; // start mid-drift rather than at a turning point
+    const base = new Image();
+    let blob: HTMLCanvasElement | null = null;
+    const size = () => {
+      const vw = canvas.clientWidth || window.innerWidth;
+      const vh = canvas.clientHeight || window.innerHeight;
+      const w = vw >= vh ? BG_RES : Math.max(8, Math.round((BG_RES * vw) / vh));
+      const h = vw >= vh ? Math.max(8, Math.round((BG_RES * vh) / vw)) : BG_RES;
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      return { w, h, vw, vh };
+    };
+    const paint = (now: number) => {
+      if (!blob) return;
+      const { w, h, vw, vh } = size();
+      drawBackdrop(ctx, base, blob, w, h, vw, vh, (now - started) / 1000);
+    };
+    const still = reducedMotion();
+    const tick = (now: number) => {
+      if (!live) return;
+      // Hold still while the view opens or closes, and redraw at 15 fps otherwise.
+      if (now - last >= BG_FRAME_MS && !canvas.closest(".np-animating")) {
+        last = now;
+        paint(now);
+      }
+      if (!still) frame = requestAnimationFrame(tick);
+    };
+    base.onload = () => {
+      if (!live) return;
+      blob = blobSprite(base);
+      paint(performance.now());
+      if (!still) frame = requestAnimationFrame(tick);
+    };
+    base.src = src;
+    const onResize = () => paint(performance.now());
+    window.addEventListener("resize", onResize);
+    return () => {
+      live = false;
+      cancelAnimationFrame(frame);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [mounted, src]);
+
+  if (!mounted) return null;
   return (
-    <div aria-hidden className="pointer-events-none absolute inset-0 overflow-hidden [animation:fade-in_0.8s_ease-out]">
-      {/* Base: the whole screen, flipped so its colors differ from the fields above it. */}
-      <div className="absolute inset-[-10%] scale-x-[-1] bg-cover saturate-[1.3]" style={url} />
-      <div className={`${field} -top-[25vmax] -left-[20vmax] w-[90vmax] [animation:np-drift-a_70s_ease-in-out_infinite_alternate]`} style={url} />
-      <div
-        className={`${field} -right-[25vmax] -bottom-[30vmax] w-[100vmax] rotate-180 saturate-[1.4] [animation:np-drift-b_85s_ease-in-out_infinite_alternate]`}
-        style={url}
-      />
-      <div className={`${field} top-[30vh] left-[35vw] w-[60vmax] opacity-60 [animation:np-drift-c_95s_ease-in-out_infinite_alternate]`} style={url} />
-      <div className="absolute inset-0 bg-black/30" />
-    </div>
+    <canvas
+      ref={canvasRef}
+      aria-hidden
+      className={`pointer-events-none absolute inset-0 size-full ${fresh ? "[animation:fade-in_0.8s_ease-out]" : ""}`}
+    />
   );
 }
 
@@ -332,11 +594,11 @@ function ArtworkWithVolume({ albumId }: { albumId: number | null }) {
   return (
     <div
       data-np-art
-      className="group/art relative origin-top-left [will-change:transform]"
+      className="group/art relative origin-top-left"
       onWheel={(e) => setVolume(Math.min(1, Math.max(0, volume - Math.sign(e.deltaY) * 0.04)))}
     >
       <Cover albumId={albumId} className="w-full shadow-2xl shadow-black/50" iconSize={64} rounded="rounded-[22px]" eager />
-      <div className="absolute inset-x-0 bottom-0 flex h-[30%] items-center gap-3 rounded-b-[22px] bg-black/25 px-[8%] opacity-0 backdrop-blur-2xl transition-opacity duration-200 group-hover/art:opacity-100 focus-within:opacity-100">
+      <div className="absolute inset-x-0 bottom-0 flex h-[30%] items-center gap-3 rounded-b-[22px] np-vol bg-black/25 px-[8%] opacity-0 transition-opacity duration-200 group-hover/art:opacity-100 group-hover/art:backdrop-blur-2xl focus-within:opacity-100 focus-within:backdrop-blur-2xl">
         <button
           type="button"
           aria-label={volume === 0 ? "Unmute" : "Mute"}
@@ -528,16 +790,18 @@ const PRIMARY = "h-8 rounded-full bg-white px-4 text-[12.5px] font-semibold text
 const SECONDARY = "h-8 rounded-full border border-hairline bg-white/[0.06] px-4 text-[12.5px] font-medium text-white/85 transition hover:bg-white/[0.12] active:scale-95 disabled:opacity-40";
 
 function LyricsPane({ track }: { track: Track }) {
-  const [embedded, setEmbedded] = useState<{ data: LyricsOut } | { error: string } | null>(null);
+  const [embedded, setEmbedded] = useState<{ data: LyricsOut } | { error: string } | null>(() => {
+    const cached = lyricsCache.get(track.id);
+    return cached ? { data: cached } : null;
+  });
   const [lookup, setLookup] = useState<Lookup>({ phase: "idle" });
   const alive = useRef(true);
 
   useEffect(() => {
     alive.current = true;
     const ctl = new AbortController();
-    api
-      .lyrics(track.id, ctl.signal)
-      .then((data) => alive.current && setEmbedded({ data }))
+    loadLyrics(track.id, ctl.signal)
+      .then((data) => alive.current && setEmbedded((cur) => (cur && "data" in cur && cur.data === data ? cur : { data })))
       .catch((err) => {
         if (alive.current && !(err instanceof DOMException && err.name === "AbortError")) setEmbedded({ error: errorText(err) });
       });
@@ -568,6 +832,7 @@ function LyricsPane({ track }: { track: Track }) {
       .saveLyrics(track.id, result.lyrics!.text)
       .then((data) => {
         if (!alive.current) return;
+        lyricsCache.set(track.id, data);
         setEmbedded({ data });
         setLookup({ phase: "idle" });
         toast.success(`Lyrics saved to ${basename(track.file_path)}`);
@@ -704,9 +969,8 @@ function lineTone(i: number, active: number): string {
 }
 
 function SyncedLines({ lines }: { lines: LyricsBody["lines"] }) {
-  const t = usePlayhead(0.05);
   const seek = usePlayer((s) => s.seek);
-  const active = activeLineIndex(lines, t);
+  const active = useActiveLine(lines, activeLineIndex);
   const boxRef = useRef<HTMLDivElement>(null);
   const lineRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const [pausedUntil, setPausedUntil] = useState(0);

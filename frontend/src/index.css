@@ -127,21 +127,25 @@ select:focus-visible,
   }
 }
 
-/* Now Playing background drift: slow, small movements, transform only. */
-@keyframes np-drift-a {
-  from { transform: translate3d(0, 0, 0) rotate(0deg) scale(1); }
-  to { transform: translate3d(12vw, 8vh, 0) rotate(40deg) scale(1.15); }
+
+/* Tauri desktop shell: the overlay title bar floats over the page, so keep the macOS traffic lights
+   clear of the UI and let the top strip drag the window. Not applied in a browser. */
+html[data-tauri] .app-backdrop {
+  padding-top: 32px;
 }
-@keyframes np-drift-b {
-  from { transform: translate3d(0, 0, 0) rotate(180deg) scale(1.1); }
-  to { transform: translate3d(-10vw, -10vh, 0) rotate(130deg) scale(0.95); }
+html[data-tauri] .tauri-drag {
+  display: block;
 }
-@keyframes np-drift-c {
-  from { transform: translate3d(-8vw, 6vh, 0) rotate(0deg); }
-  to { transform: translate3d(10vw, -8vh, 0) rotate(-60deg); }
+html[data-tauri] .np-top {
+  padding-left: 88px;
 }
-@media (prefers-reduced-motion: reduce) {
-  .np-bg-layer {
-    animation: none !important;
-  }
+
+/* Now Playing open/close (NowPlaying.tsx). Only transform and opacity animate; these rules keep
+   every frame composite-only on WebKit (Intel Macs especially) and switch off once it settles.
+   The view keeps one layer for its whole life (will-change on .np-root); the artwork and content
+   blocks are promoted by their own animations. */
+/* Nothing else re-filters while the view moves (the background canvas also holds still). */
+.np-root.np-animating .np-vol {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
