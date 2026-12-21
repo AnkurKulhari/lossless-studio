@@ -23,16 +23,22 @@ export function ScannerCard() {
   const [job, setJob] = useState<ScanJob | null>(null);
   const [error, setError] = useState<string | null>(null);
   const source = useRef<EventSource | null>(null);
+  const retry = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastReload = useRef({ at: 0, processed: -1 });
 
   const close = () => {
+    if (retry.current !== null) clearTimeout(retry.current);
+    retry.current = null;
     source.current?.close();
     source.current = null;
   };
 
   const onJob = useCallback((next: ScanJob | null) => {
     setJob(next);
-    if (!next) return;
+    if (!next) {
+      close();
+      return;
+    }
     const reload = useLibrary.getState().reload;
     if (finished(next)) {
       close();
@@ -60,21 +66,31 @@ export function ScannerCard() {
     close();
     const es = new EventSource(SCAN_STREAM_URL);
     source.current = es;
+    const poll = async () => {
+      try {
+        const { job } = await api.scanStatus();
+        if (source.current !== es) return;
+        onJob(job);
+        if (job && !finished(job)) retry.current = setTimeout(poll, LIVE_RELOAD_MS);
+      } catch {
+        if (source.current !== es) return;
+        close();
+        setJob(null);
+        setError("Lost connection to scan progress.");
+      }
+    };
+    const fallback = () => {
+      es.close();
+      void poll();
+    };
     es.onmessage = (ev: MessageEvent<string>) => {
       try {
         onJob((JSON.parse(ev.data) as ScanStatus).job);
       } catch {
-        /* ignore a malformed event */
+        fallback();
       }
     };
-    es.onerror = () => {
-      // EventSource would retry forever; fall back to one status read instead.
-      close();
-      api
-        .scanStatus()
-        .then((s) => onJob(s.job))
-        .catch(() => setError("Lost connection to scan progress."));
-    };
+    es.onerror = fallback;
   }, [onJob]);
 
   // Pick up a scan that is already running (e.g. after a page reload).
@@ -88,7 +104,9 @@ export function ScannerCard() {
           attach();
         }
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (!ctl.signal.aborted) setError("Could not read scan status.");
+      });
     return () => {
       ctl.abort();
       close();

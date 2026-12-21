@@ -140,6 +140,7 @@ class Library:
                 "error": rec.error,
                 "scanned_at": now,
                 "album_id": album_id,
+                "cover_sha256": tags.cover.sha256 if tags and tags.cover else None,
                 "year": _year(fields.get("date")),
                 "tags_json": json.dumps({k: list(v) for k, v in (tags.raw if tags else {}).items()}),
             }
@@ -148,6 +149,10 @@ class Library:
 
             names = list(columns)
             updates = ", ".join(f"{c} = excluded.{c}" for c in names if c != "file_path")
+            # An external replacement no longer belongs to a previous artwork edit.
+            updates += (", auto_cover_sha256 = CASE WHEN tracks.mtime = excluded.mtime "
+                        "AND tracks.file_size = excluded.file_size "
+                        "AND tracks.cover_sha256 = excluded.cover_sha256 THEN tracks.auto_cover_sha256 END")
             track_id: int = conn.execute(
                 f"INSERT INTO tracks ({', '.join(names)}) VALUES ({_placeholders(len(names))}) "
                 f"ON CONFLICT(file_path) DO UPDATE SET {updates} RETURNING id",
@@ -167,7 +172,9 @@ class Library:
                 self._delete_album_if_orphan(conn, old["album_id"])
         return track_id
 
-    def update_track_tags(self, track_id: int, mtime: int, file_size: int, tags: TagInfo) -> None:
+    def update_track_tags(
+        self, track_id: int, mtime: int, file_size: int, tags: TagInfo, added_cover: str | None = None
+    ) -> None:
         """Record a tag edit: new tags, album link, and the file's new stat.
 
         Storing the new ``mtime``/``file_size`` makes the next scan treat the
@@ -176,13 +183,18 @@ class Library:
         now = time.time()
         with self.db.write() as conn:
             row = conn.execute(
-                "SELECT file_path, album_id FROM tracks WHERE id = ?", (track_id,)
+                "SELECT file_path, album_id, auto_cover_sha256 FROM tracks WHERE id = ?", (track_id,)
             ).fetchone()
             if row is None:
                 raise KeyError(track_id)
             album_id = self._resolve_album(conn, tags, row["file_path"], now)
             columns: dict[str, Any] = {c: tags.fields.get(c) for c in _TAG_COLUMNS}
+            cover_hash = tags.cover.sha256 if tags.cover else None
+            if album_id == row["album_id"] and cover_hash == row["auto_cover_sha256"]:
+                added_cover = cover_hash
             columns.update(
+                cover_sha256=cover_hash,
+                auto_cover_sha256=added_cover,
                 year=_year(tags.fields.get("date")),
                 tags_json=json.dumps({k: list(v) for k, v in tags.raw.items()}),
                 album_id=album_id,
@@ -294,8 +306,9 @@ class Library:
         with self.db.write() as conn:
             cur = conn.execute(
                 "UPDATE albums SET cover_art = NULL, cover_mime = NULL, cover_sha256 = NULL "
-                "WHERE id = ? AND cover_sha256 = ?",
-                (album_id, sha256),
+                "WHERE id = ? AND cover_sha256 = ? AND NOT EXISTS "
+                "(SELECT 1 FROM tracks WHERE album_id = ? AND cover_sha256 = ?)",
+                (album_id, sha256, album_id, sha256),
             )
             return cur.rowcount > 0
 

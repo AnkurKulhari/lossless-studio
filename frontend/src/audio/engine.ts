@@ -560,11 +560,11 @@ export class AudioEngine {
   }
 
   /** Pull the silent deck onto the audible deck's timestamp. */
-  private alignInactive(force = false): void {
+  private alignInactive(): void {
     if (this.state.mode !== "compare") return;
     const from = this.voices[this.deckVoice[this.state.activeDeck]]!;
     const other = this.voices[this.deckVoice[this.state.activeDeck === "A" ? "B" : "A"]]!;
-    if (force || Math.abs(other.el.currentTime - from.el.currentTime) > DRIFT_LIMIT_S) {
+    if (Math.abs(other.el.currentTime - from.el.currentTime) > DRIFT_LIMIT_S) {
       other.el.currentTime = from.el.currentTime;
     }
   }
@@ -627,17 +627,19 @@ export class AudioEngine {
     // this when the previous range request is cancelled), reload and resume once or twice
     // before reporting an error.
     if (voice.el.error?.code === MediaError.MEDIA_ERR_NETWORK && voice.trackId !== null && voice.retries < 2) {
-      voice.retries++;
+      const retry = ++voice.retries;
+      const token = this.token;
+      const trackId = voice.trackId;
       const el = voice.el;
       const at = el.currentTime;
       const resume = this.isAudible(index) && this.state.playing;
       const onMeta = () => {
-        el.removeEventListener("loadedmetadata", onMeta);
+        if (token !== this.token || voice.trackId !== trackId || voice.retries !== retry) return;
         el.currentTime = at;
-        if (resume) void el.play().catch(() => {});
+        if (resume && this.isAudible(index)) void this.play();
       };
-      el.addEventListener("loadedmetadata", onMeta);
-      el.src = streamUrl(voice.trackId);
+      el.addEventListener("loadedmetadata", onMeta, { once: true });
+      el.src = streamUrl(trackId);
       return;
     }
     voice.failed = true;

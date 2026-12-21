@@ -27,7 +27,10 @@ from mutagen.wave import WAVE
 import backend.db.scanner as scanner_mod
 import backend.db.tagger as tagger_mod
 from backend.api.app import create_app
+from backend.api.pcm_stream import pcm_source
 from backend.db import Database, Library, Scanner
+from backend.db.database import _SCHEMA
+from backend.db.models import Cover
 from backend.db.tags import audio_payload_digest
 from backend.dsp import DecoderUnavailableError, analyze_file
 from backend.tests import signals as sig
@@ -393,6 +396,28 @@ def test_scan_runs_in_the_background_without_blocking_the_api(client, music, mon
     assert wait_for_job(client)["analyzed"] == 5
 
 
+def test_failed_initial_save_releases_scanner_and_connections(tmp_path, monkeypatch):
+    db = Database(tmp_path / "library.db")
+    library = Library(db)
+    scanner = Scanner(library)
+    save = library.save_job
+
+    def fail_once(job):
+        monkeypatch.setattr(library, "save_job", save)
+        raise sqlite3.OperationalError("database busy")
+
+    monkeypatch.setattr(library, "save_job", fail_once)
+    try:
+        for expected in ("failed", "completed", "completed"):
+            job = scanner.start_scan(str(tmp_path))
+            scanner._coordinator.join(timeout=5)
+            assert scanner.get_job(job.id).status == expected
+            assert len(db._connections) == 1
+    finally:
+        scanner.shutdown()
+        db.close()
+
+
 def test_scan_request_validation(client, tmp_path):
     assert client.post("/api/scan", json={"path": str(tmp_path / "missing")}).status_code == 400
     assert client.post("/api/scan", json={"path": str(tmp_path / "state" / "library.db")}).status_code == 400
@@ -745,6 +770,37 @@ def test_tags_that_do_not_read_back_as_written_are_rejected(scanned, client, mus
     assert path.read_bytes() == original
 
 
+def test_concurrent_edit_survives_copy_verification(scanned, client, music, monkeypatch):
+    path = music / "rock" / "a.flac"
+    write = tagger_mod.write_tags_in_place
+
+    def external_edit(*args):
+        write(*args)
+        audio = FLAC(path)
+        audio["artist"] = "External"
+        audio.save()
+
+    monkeypatch.setattr(tagger_mod, "write_tags_in_place", external_edit)
+    result = patch_tags(client, [scanned["a.flac"]["id"]], title="New")
+    assert result["failed"] == 1
+    assert FLAC(path)["artist"] == ["External"]
+    assert FLAC(path)["title"] == ["Alpha"]
+
+
+def test_tag_edit_preserves_symlinks(client, music):
+    link = music / "link.flac"
+    link.symlink_to(music / "rock" / "a.flac")
+    scan(client, music)
+    result = patch_tags(client, [tracks(client)["link.flac"]["id"]], title="New")
+    assert result["failed"] == 1 and link.is_symlink()
+    assert FLAC(link)["title"] == ["Alpha"]
+
+
+def test_missing_lyrics_file_returns_404(scanned, client, music):
+    (music / "rock" / "a.flac").unlink()
+    assert client.put(f"/api/tracks/{scanned['a.flac']['id']}/lyrics", json={"text": "line"}).status_code == 404
+
+
 def test_edit_is_refused_when_the_file_changed_since_the_scan(scanned, client, music):
     path = music / "rock" / "a.flac"
     st = path.stat()
@@ -829,6 +885,14 @@ def test_invalid_batch_tag_requests_are_rejected(client, payload):
 # ---------------------------------------------------------------------------
 # Streaming
 # ---------------------------------------------------------------------------
+
+
+def test_large_flac_falls_back_to_original_stream(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    info = SimpleNamespace(format="FLAC", subtype="PCM_24", channels=2, samplerate=192000, frames=192000 * 7200)
+    monkeypatch.setattr(sf, "info", lambda path: info)
+    assert pcm_source(tmp_path / "long.flac") is None
 
 
 def test_stream_serves_non_flac_files_unchanged_and_advertises_ranges(scanned, client, music):
@@ -937,6 +1001,26 @@ def test_stream_404_when_the_file_is_gone(scanned, client, music):
 # ---------------------------------------------------------------------------
 
 
+def test_artwork_undo_only_removes_app_edits(client, music, monkeypatch):
+    first = music / "rock" / "a.flac"
+    first.rename(music / ".hidden" / "saved.flac")
+    scan(client, music)
+    track = tracks(client)["b.flac"]
+    finder = client.app.state.lossless.artwork.finder
+    cover = Cover(PNG, "image/png")
+    monkeypatch.setattr(finder, "find", lambda album, artist: ("fixture", cover))
+    result = client.post(f"/api/tracks/{track['id']}/artwork/fetch").json()
+    assert result["applied"] == 1
+    (music / ".hidden" / "saved.flac").rename(first)
+    scan(client, music)
+    url = f"/api/albums/{track['album_id']}/artwork/undo"
+    undo = client.post(url, json={"sha256": cover.sha256}).json()
+    assert undo["removed"] == 1 and not undo["cover_cleared"]
+    assert FLAC(first).pictures[0].data == PNG
+    assert not FLAC(music / "rock" / "b.flac").pictures
+    assert client.post(url, json={"sha256": cover.sha256}).json()["removed"] == 0
+
+
 def test_cover_art_is_extracted_and_served_safely(scanned, client):
     album_id = scanned["a.flac"]["album_id"]
     r = client.get(f"/api/albums/{album_id}/cover")
@@ -995,6 +1079,31 @@ def test_a_changed_cover_replaces_the_album_cover_on_rescan(client, music):
 # ---------------------------------------------------------------------------
 # Database
 # ---------------------------------------------------------------------------
+
+
+def test_v1_migration_preserves_rows_and_prevents_id_reuse(tmp_path):
+    path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(_SCHEMA.replace(" AUTOINCREMENT", ""))
+    conn.executescript("""
+        INSERT INTO albums(album_key, title, created_at) VALUES ('old', 'Old', 0);
+        INSERT INTO tracks(file_path, mtime, file_size, status, scanned_at, album_id)
+            VALUES ('old', 0, 0, 'ok', 0, 1);
+        PRAGMA user_version = 1;
+    """)
+    conn.close()
+    db = Database(path)
+    try:
+        conn = db.connect()
+        assert conn.execute("SELECT album_id FROM tracks WHERE id=1").fetchone()[0] == 1
+        conn.execute("DELETE FROM tracks")
+        conn.execute("DELETE FROM albums")
+        assert conn.execute("INSERT INTO albums(album_key, title, created_at) VALUES ('new', 'New', 0)").lastrowid > 1
+        assert conn.execute("INSERT INTO tracks(file_path, mtime, file_size, status, scanned_at) "
+                            "VALUES ('new', 0, 0, 'ok', 0)").lastrowid > 1
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    finally:
+        db.close()
 
 
 def test_database_uses_wal_and_has_the_expected_tables(client):

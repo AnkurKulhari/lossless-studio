@@ -33,7 +33,6 @@ from watchdog.observers import Observer
 from backend.db.library import Library
 from backend.db.models import (
     JobStatus,
-    ScanCounters,
     ScanJob,
     TrackRecord,
     TrackStatus,
@@ -207,8 +206,8 @@ class Scanner:
         job = run.job
         job.status = JobStatus.RUNNING
         job.started_at = time.time()
-        self.library.save_job(run.snapshot())
         try:
+            self.library.save_job(run.snapshot())
             notes = self._scan(run)
             job.status = JobStatus.COMPLETED
             job.message = "; ".join(notes) or None
@@ -224,6 +223,7 @@ class Scanner:
                 log.exception("could not save final state of scan %s", job.id)
             with self._lock:
                 self._active = None
+            self.library.db.close_thread_connection()
 
     def _scan(self, run: _Run) -> list[str]:
         job = run.job

@@ -10,4 +10,3 @@ dist/
 *.db
 *.sqlite3
 .kiro/
-.kiro/

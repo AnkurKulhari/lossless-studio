@@ -342,6 +342,8 @@ def put_lyrics(track_id: int, body: LyricsSaveIn, state: State) -> dict[str, Any
     track = _require_track(state, track_id)
     try:
         save_lyrics(state.library, track_id, body.text)
+    except (FileNotFoundError, KeyError) as exc:
+        raise HTTPException(404, "track or audio file is missing") from exc
     except LyricsError as exc:
         code = 415 if "cannot be saved" in str(exc) else 422
         raise HTTPException(code, str(exc)) from exc

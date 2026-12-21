@@ -58,7 +58,9 @@ def pcm_source(path: Path) -> PcmSource | None:
     bits = _SUBTYPE_BITS.get(info.subtype)
     if info.format != "FLAC" or bits is None or info.frames <= 0 or info.channels < 1:
         return None
-    return PcmSource(Path(path), info.samplerate, info.channels, bits, info.frames)
+    src = PcmSource(path, info.samplerate, info.channels, bits, info.frames)
+    # RIFF stores the stream size minus eight in an unsigned 32-bit field.
+    return src if src.size - 8 <= 0xFFFFFFFF else None
 
 
 def wav_header(src: PcmSource) -> bytes:

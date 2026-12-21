@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AudioEngine } from "./engine";
+import type { Track } from "../api/types";
+import { usePlayer } from "../state/player";
+import { AudioEngine, engine as playerEngine } from "./engine";
 
 class FakeParam {
   value = 0;
@@ -89,6 +91,19 @@ afterEach(() => {
 });
 
 describe("A/B comparison", () => {
+  it("keeps the remaining deck and queue in sync when the active deck is removed", () => {
+    const player = usePlayer.getState();
+    const track = (id: number) => ({ id, integrated_lufs: -14 }) as Track;
+    player.setDeck("A", track(1));
+    player.setDeck("B", track(2));
+    player.startCompare("A", false);
+    player.setDeck("A", null);
+    const { nowPlaying, queue, index } = usePlayer.getState();
+    expect(playerEngine.getState()).toMatchObject({ mode: "single", trackId: 2 });
+    expect(nowPlaying?.id).toBe(2);
+    expect(queue[index]?.id).toBe(2);
+  });
+
   it("streams each deck from the range-capable endpoint", async () => {
     await engine.enterCompare(A, B, "A", { autoplay: false });
     expect(FakeAudio.all.map((a) => a.src).sort()).toEqual(["/api/tracks/1/stream", "/api/tracks/2/stream"]);
@@ -164,6 +179,19 @@ describe("A/B comparison", () => {
     expect(gainOf(1)).toBe(1);
     expect(el(0).src).toBe(""); // the other voice is released
   });
+});
+
+it("discards a pending retry when the voice loads another track", async () => {
+  await engine.load(1);
+  el(0).currentTime = 42;
+  Object.assign(el(0), { error: { code: MediaError.MEDIA_ERR_NETWORK } });
+  el(0).dispatchEvent(new Event("error"));
+  el(0).error = null;
+  el(0).pause();
+  await engine.load(2, { autoplay: false });
+  el(0).dispatchEvent(new Event("loadedmetadata"));
+  expect(engine.getCurrentTime()).toBe(0);
+  expect(el(0).paused).toBe(true);
 });
 
 describe("gapless handoff", () => {

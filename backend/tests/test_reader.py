@@ -216,7 +216,7 @@ def _build_wav(path: Path, bits: int, samples: np.ndarray, fs: int = _FS) -> Non
     ``samples`` is (frames, channels) native ints; each is written as
     ``ceil(bits / 8)`` little-endian bytes, as the WAV spec requires.
     """
-    frames, channels = samples.shape
+    channels = samples.shape[1]
     width = (bits + 7) // 8
     block_align = channels * width
     data = b"".join(int(v).to_bytes(width, "little", signed=True) for v in samples.reshape(-1))

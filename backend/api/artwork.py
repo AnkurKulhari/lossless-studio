@@ -122,6 +122,10 @@ class ArtworkService:
     _locks: dict[int, threading.Lock] = field(default_factory=dict)
     _guard: threading.Lock = field(default_factory=threading.Lock)
 
+    def _album_lock(self, album_id: int) -> threading.Lock:
+        with self._guard:
+            return self._locks.setdefault(album_id, threading.Lock())
+
     def _result(self, status: str, album: Any = None, **kw: Any) -> dict[str, Any]:
         out = {"status": status, "album_id": album["id"] if album else None,
                "album_title": album["title"] if album else None, "cover_sha256": None,
@@ -142,10 +146,10 @@ class ArtworkService:
             return self._result("present", album, cover_sha256=album["cover_sha256"])
         if album_id in self._memory:
             return self._result("not_found", album, remembered=True)
-        with self._guard:
-            lock = self._locks.setdefault(album_id, threading.Lock())
-        with lock:
+        with self._album_lock(album_id):
             album = self.library.get_album(album_id)
+            if album is None:
+                return self._result("skipped")
             if album["cover_sha256"]:
                 return self._result("present", album, cover_sha256=album["cover_sha256"])
             if album_id in self._memory:
@@ -165,8 +169,8 @@ class ArtworkService:
                 try:
                     if sniff_container(path) in _WRITABLE and not embedded_picture_hashes(path):
                         targets.append(tid)
-                except Exception:  # missing or unreadable file: nothing to embed into
-                    continue
+                except Exception as exc:
+                    log.warning("cannot check artwork for %s: %s", path, exc)
             results = embed_album_cover(self.library, targets, cover)
             self.library.set_album_cover(album_id, cover)
             applied = sum(r.ok for r in results)
@@ -175,10 +179,13 @@ class ArtworkService:
                                 source=source, applied=applied, failed=failed)
 
     def undo(self, album_id: int, sha256: str) -> dict[str, Any]:
-        if self.library.get_album(album_id) is None:
-            raise KeyError(album_id)
-        removed, skipped, failures = remove_album_cover(self.library, self.library.album_track_ids(album_id), sha256)
-        cleared = self.library.clear_album_cover_if(album_id, sha256)
-        self._memory.add(album_id)
+        with self._album_lock(album_id):
+            if self.library.get_album(album_id) is None:
+                raise KeyError(album_id)
+            ids = self.library.album_track_ids(album_id)
+            removed, skipped, failures = remove_album_cover(self.library, ids, sha256)
+            cleared = removed > 0 and self.library.clear_album_cover_if(album_id, sha256)
+            if cleared:
+                self._memory.add(album_id)
         return {"removed": removed, "skipped": skipped, "cover_cleared": cleared,
                 "failed": [{"track_id": r.track_id, "error": r.error or "failed"} for r in failures]}

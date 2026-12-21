@@ -39,7 +39,6 @@ interface UiStore {
   setSearch: (q: string) => void;
   openAlbum: (a: AlbumFilter | null) => void;
   setSelection: (ids: Iterable<number>) => void;
-  toggleSelected: (id: number) => void;
   clearSelection: () => void;
   inspect: (id: number | null) => void;
   setAbPanelOpen: (open: boolean) => void;
@@ -77,12 +76,6 @@ export const useUi = create<UiStore>((set) => ({
   setSearch: (search) => set({ search }),
   openAlbum: (albumFilter) => set(albumFilter ? { albumFilter, view: "list", selection: new Set() } : { albumFilter: null }),
   setSelection: (ids) => set({ selection: new Set(ids) }),
-  toggleSelected: (id) =>
-    set((s) => {
-      const next = new Set(s.selection);
-      if (!next.delete(id)) next.add(id);
-      return { selection: next };
-    }),
   clearSelection: () => set({ selection: new Set() }),
   inspect: (inspectId) => set({ inspectId }),
   setAbPanelOpen: (abPanelOpen) => set({ abPanelOpen }),

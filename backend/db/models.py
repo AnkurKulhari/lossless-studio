@@ -48,12 +48,6 @@ TEXT_TAG_FIELDS = ("title", "artist", "album", "album_artist", "genre", "date")
 INT_TAG_FIELDS = ("track_number", "track_total", "disc_number", "disc_total")
 TAG_FIELDS = TEXT_TAG_FIELDS + INT_TAG_FIELDS
 
-# Image types the API will serve. Anything else is dropped at extraction so a
-# crafted tag cannot make the server emit an arbitrary Content-Type.
-COVER_MIME_TYPES = frozenset(
-    {"image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp"}
-)
-
 
 @dataclass(frozen=True)
 class Cover:

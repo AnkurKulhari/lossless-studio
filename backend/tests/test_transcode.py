@@ -89,6 +89,14 @@ def _audio(cutoffs: list[float | None]) -> DecodedAudio:
     return DecodedAudio.from_pcm(x, FS, None)
 
 
+@pytest.mark.parametrize("fs", [8000, 16000, 22050])
+def test_empty_search_band_is_inconclusive(fs):
+    audio = DecodedAudio.from_pcm(np.tile(_noise(fs, None), (5, 1)), fs, None)
+    result = detect_transcode(audio)
+    assert result.verdict is Verdict.INCONCLUSIVE
+    assert result.confidence == 0
+
+
 def test_full_band_is_authentic_lossless():
     r = detect_transcode(_audio([None] * 8))
     assert r.verdict is Verdict.AUTHENTIC_LOSSLESS

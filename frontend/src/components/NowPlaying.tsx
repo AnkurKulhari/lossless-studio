@@ -752,7 +752,11 @@ function useAlbumArtwork(track: Track): string | null {
                 api
                   .undoArtwork(albumId, r.cover_sha256!)
                   .then((u) => {
-                    setVersion(albumId, "none");
+                    if (u.cover_cleared) setVersion(albumId, "none");
+                    if (u.failed.length) {
+                      toast.error(`Removed artwork from ${u.removed} tracks. ${u.failed.length} failed: ${u.failed[0]!.error}`);
+                      return;
+                    }
                     toast.success(`Removed the artwork from ${u.removed} track${u.removed === 1 ? "" : "s"}.`);
                   })
                   .catch((err) => toast.error(`Couldn't undo the artwork: ${errorText(err)}`));

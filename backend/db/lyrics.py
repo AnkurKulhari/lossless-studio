@@ -8,7 +8,6 @@ written. This module never decodes audio.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -108,15 +107,6 @@ def parse_lyrics(text: str) -> Lyrics:
     if lines:
         return Lyrics("synced", text, tuple(lines))
     return Lyrics("plain", text, tuple(LyricLine(None, ln) for ln in text.split("\n")))
-
-
-def format_lrc(lines: Iterable[LyricLine]) -> str:
-    out = []
-    for ln in lines:
-        cs = round((ln.time_s or 0.0) * 100)
-        m, rem = divmod(cs, 6000)
-        out.append(f"[{m:02d}:{rem // 100:02d}.{rem % 100:02d}] {ln.text}".rstrip())
-    return "\n".join(out)
 
 
 # ---------------------------------------------------------------------------

@@ -64,7 +64,6 @@ interface PlayerStore {
   startCompare: (deck?: Deck, autoplay?: boolean) => void;
   exitCompare: () => void;
   selectDeck: (deck: Deck) => void;
-  toggleDeck: () => void;
   compare: (a: Track, b: Track) => void;
 }
 
@@ -212,8 +211,10 @@ export const usePlayer = create<PlayerStore>((set, get) => {
 
     exitCompare: () => {
       if (engine.getState().mode !== "compare") return;
-      const keep = engine.getState().activeDeck;
-      const track = get().decks[keep];
+      const active = engine.getState().activeDeck;
+      const { decks } = get();
+      const keep = decks[active] ? active : active === "A" ? "B" : "A";
+      const track = decks[keep];
       engine.exitCompare(keep);
       if (!track) return;
       const { queue } = get();
@@ -232,11 +233,6 @@ export const usePlayer = create<PlayerStore>((set, get) => {
       }
       engine.selectDeck(deck);
       set({ nowPlaying: track });
-    },
-
-    toggleDeck: () => {
-      const s = engine.getState();
-      get().selectDeck(s.mode === "compare" && s.activeDeck === "A" ? "B" : "A");
     },
 
     compare: (a, b) => {

@@ -514,7 +514,7 @@ def detect_transcode(
     x = audio.float_samples
 
     chosen = _select_segments(x, config)
-    if len(chosen) < config.min_segments:
+    if len(chosen) < config.min_segments or nyquist - config.search_margin_hz < config.search_min_hz:
         return TranscodeReport(
             verdict=Verdict.INCONCLUSIVE,
             cutoff_hz=None,

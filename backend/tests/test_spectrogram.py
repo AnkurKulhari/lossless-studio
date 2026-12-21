@@ -55,7 +55,7 @@ def test_spectrogram_shape_and_range(case: dict) -> None:
 
     n_samples = audio.metadata.frames
     hop = n_fft // 2
-    n_frames = 1 if n_samples < n_fft else 1 + (n_samples - n_fft) // hop
+    n_frames = 1 + max(0, n_samples - n_fft + hop - 1) // hop
     rows = min(n_fft // 2 + 1, case["max_freq_bins"])
     cols = min(n_frames, case["max_time_bins"])
 
@@ -68,8 +68,18 @@ def test_spectrogram_shape_and_range(case: dict) -> None:
     assert result.time_edges_s.shape == (cols + 1,)
     assert np.all(np.diff(result.freq_edges_hz) > 0)
     assert np.all(np.diff(result.time_edges_s) > 0)
+    assert result.time_edges_s[-1] == n_samples / audio.metadata.sample_rate
     assert result.freq_edges_hz[0] == 0.0
     assert result.freq_edges_hz[-1] == audio.metadata.sample_rate / 2
+
+
+def test_final_partial_hop_includes_tail_audio():
+    samples = np.zeros(6000)
+    samples[4300:] = 0.8
+    spec = compute_spectrogram(DecodedAudio.from_pcm(samples, 44100, None))
+    assert spec.db[:, 0].max() == spec.floor_db
+    assert spec.db[:, -1].max() > -20
+    assert spec.time_edges_s[-1] == len(samples) / 44100
 
 
 def _make_audio(samples: np.ndarray, sample_rate: int, bits: int | None) -> DecodedAudio:

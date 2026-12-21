@@ -105,7 +105,9 @@ def compute_spectrogram(
         x = np.pad(x, ((0, n_fft - x.shape[0]), (0, 0)))
     n_samples, n_channels = x.shape
 
-    n_frames = 1 + (n_samples - n_fft) // hop
+    # Anchor the last full window at the end, including any partial hop.
+    n_frames = 1 + (n_samples - n_fft + hop - 1) // hop
+    starts = np.minimum(np.arange(n_frames) * hop, n_samples - n_fft)
     n_bins = n_fft // 2 + 1
 
     col_groups = np.array_split(np.arange(n_frames), min(n_frames, max_time_bins))
@@ -114,7 +116,7 @@ def compute_spectrogram(
 
     # Per-channel frame views: frame i starts at sample i * hop. No copy until windowed.
     channel_frames = [
-        sliding_window_view(x[:, c], n_fft)[::hop] for c in range(n_channels)
+        sliding_window_view(x[:, c], n_fft) for c in range(n_channels)
     ]
 
     power = np.empty((n_bins, len(col_groups)), dtype=np.float64)
@@ -125,7 +127,7 @@ def compute_spectrogram(
             hi = min(lo + _FRAME_BATCH, stop)
             batch_power = np.zeros((hi - lo, n_bins), dtype=np.float64)
             for frames in channel_frames:
-                chunk = frames[lo:hi].astype(np.float64) * window
+                chunk = frames[starts[lo:hi]] * window
                 mag = np.abs(np.fft.rfft(chunk, axis=1)) * scale
                 batch_power += mag * mag
             batch_power /= n_channels
@@ -148,12 +150,8 @@ def compute_spectrogram(
     boundaries = np.append(row_starts, n_bins).astype(np.float64)
     freq_edges = np.clip((boundaries - 0.5) * bin_hz, 0.0, nyquist)
 
-    col_starts = np.array([g[0] for g in col_groups], dtype=np.float64)
-    last_frame = n_frames - 1
-    time_edges = np.append(
-        col_starts * hop / sample_rate,
-        (last_frame * hop + n_fft) / sample_rate,
-    )
+    col_starts = starts[[g[0] for g in col_groups]]
+    time_edges = np.append(col_starts, audio.samples.shape[0]) / sample_rate
 
     return SpectrogramData(
         db=db,

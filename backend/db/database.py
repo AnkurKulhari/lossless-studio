@@ -15,12 +15,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _MIN_SQLITE = (3, 35, 0)  # UPSERT ... RETURNING
 
-_SCHEMA_V1 = """
+_SCHEMA = """
 CREATE TABLE albums (
-    id            INTEGER PRIMARY KEY,
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
     album_key     TEXT    NOT NULL UNIQUE,
     title         TEXT    NOT NULL,
     album_artist  TEXT,
@@ -33,7 +33,7 @@ CREATE TABLE albums (
 
 -- mtime is st_mtime_ns (integer nanoseconds), so equality is exact.
 CREATE TABLE tracks (
-    id            INTEGER PRIMARY KEY,
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
     file_path     TEXT    NOT NULL UNIQUE,
     mtime         INTEGER NOT NULL,
     file_size     INTEGER NOT NULL,
@@ -203,6 +203,16 @@ class Database:
         else:
             conn.execute("COMMIT")
 
+    def close_thread_connection(self) -> None:
+        """Release the connection of a short-lived scan coordinator."""
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            with self._lock:
+                if conn in self._connections:
+                    self._connections.remove(conn)
+                    conn.close()
+            del self._local.conn
+
     def close(self) -> None:
         """Close every thread's connection. The instance is unusable afterwards."""
         with self._lock:
@@ -219,19 +229,35 @@ class Database:
 
     def _migrate(self) -> None:
         conn = self.connect()
-        with self.write():
-            version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version > SCHEMA_VERSION:
-                raise DatabaseError(
-                    f"{self.path} has schema version {version}; "
-                    f"this build supports up to {SCHEMA_VERSION}"
-                )
-            if version < 1:
-                # executescript would COMMIT the open transaction, so split the
-                # script into statements and run them inside it.
-                for statement in _split_statements(_SCHEMA_V1):
-                    conn.execute(statement)
+        # Rebuilding the two parent tables must not cascade to reports.
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            with self.write():
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if version > SCHEMA_VERSION:
+                    raise DatabaseError(
+                        f"{self.path} has schema version {version}; "
+                        f"this build supports up to {SCHEMA_VERSION}"
+                    )
+                if version == SCHEMA_VERSION:
+                    return
+                for statement in _split_statements(_SCHEMA):
+                    if version == 0 or statement.startswith("CREATE INDEX idx_tracks_"):
+                        conn.execute(statement)
+                    elif statement.startswith(("CREATE TABLE albums ", "CREATE TABLE tracks ")):
+                        # SQLite requires a table rebuild to add AUTOINCREMENT.
+                        table = statement.split()[2]
+                        conn.execute(statement.replace(f"TABLE {table} ", f"TABLE new_{table} ", 1))
+                        conn.execute(f"INSERT INTO new_{table} SELECT * FROM {table}")
+                        conn.execute(f"DROP TABLE {table}")
+                        conn.execute(f"ALTER TABLE new_{table} RENAME TO {table}")
+                conn.execute("ALTER TABLE tracks ADD COLUMN auto_cover_sha256 TEXT")
+                conn.execute("ALTER TABLE tracks ADD COLUMN cover_sha256 TEXT")
+                if conn.execute("PRAGMA foreign_key_check").fetchone():
+                    raise DatabaseError("broken library references during migration")
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
 
 
 def _split_statements(script: str) -> Iterator[str]:
