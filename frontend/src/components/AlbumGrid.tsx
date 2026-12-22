@@ -1,6 +1,6 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Pause, Play } from "lucide-react";
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useLayoutEffect, useRef, useState } from "react";
 import { useEngine } from "../audio/hooks";
 import { usePlayer } from "../state/player";
 import { useUi } from "../state/ui";
@@ -71,11 +71,11 @@ const AlbumCard = memo(function AlbumCard({ album, size }: { album: Album; size:
   );
 });
 
-export function AlbumGrid({ albums }: { albums: Album[] }) {
+export function AlbumGrid({ albums, loading = false }: { albums: Album[]; loading?: boolean }) {
   const scroller = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = scroller.current;
     if (!el) return;
     const ro = new ResizeObserver(([entry]) => entry && setWidth(entry.contentRect.width));
@@ -85,7 +85,7 @@ export function AlbumGrid({ albums }: { albums: Album[] }) {
   }, []);
 
   const { columns, card } = gridMetrics(width);
-  const rowCount = Math.ceil(albums.length / columns);
+  const rowCount = loading ? 6 : Math.ceil(albums.length / columns);
   const rowHeight = card + TEXT_HEIGHT + GAP;
 
   const virtualizer = useVirtualizer({
@@ -95,10 +95,10 @@ export function AlbumGrid({ albums }: { albums: Album[] }) {
     overscan: 3,
   });
   // Row height changes with the window width.
-  useEffect(() => virtualizer.measure(), [rowHeight, virtualizer]);
+  useLayoutEffect(() => virtualizer.measure(), [rowHeight, virtualizer]);
 
   return (
-    <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto pb-32" role="list" aria-label="Albums">
+    <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto pb-32" role="list" aria-label="Albums" aria-busy={loading}>
       <div className="relative w-full" style={{ height: virtualizer.getTotalSize() + GAP }}>
         {width > 0 &&
           virtualizer.getVirtualItems().map((row) => (
@@ -108,7 +108,14 @@ export function AlbumGrid({ albums }: { albums: Album[] }) {
               className="absolute top-0 left-0 flex w-full"
               style={{ transform: `translateY(${row.start + GAP}px)`, height: rowHeight, paddingInline: PAD, gap: GAP }}
             >
-              {albums.slice(row.index * columns, (row.index + 1) * columns).map((album) => (
+              {loading ? Array.from({ length: columns }, (_, i) => (
+                <div key={i} aria-hidden style={{ width: card }}>
+                  <div className="skeleton aspect-square rounded-[18px]" />
+                  <div className="skeleton mt-3 h-3 w-3/4 rounded" />
+                  <div className="skeleton mt-1.5 h-3 w-1/2 rounded" />
+                  <div className="skeleton mt-1.5 h-3 w-1/3 rounded" />
+                </div>
+              )) : albums.slice(row.index * columns, (row.index + 1) * columns).map((album) => (
                 <div key={album.id} role="listitem">
                   <AlbumCard album={album} size={card} />
                 </div>

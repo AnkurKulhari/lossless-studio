@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useLayoutEffect } from "react";
 import { engine } from "./audio/engine";
 import { ABPanel } from "./components/ABPanel";
 import { BatchEditModal } from "./components/BatchEditModal";
@@ -12,17 +12,15 @@ import { useLibrary } from "./state/library";
 import { usePlayer } from "./state/player";
 import { useUi } from "./state/ui";
 
-const FACET_DEBOUNCE_MS = 150;
-
 /** Reload the library whenever the server-side query (section, facets, sort) changes. */
 function useLibraryQuery() {
   const section = useUi((s) => s.section);
   const facets = useUi((s) => s.facets);
   const sort = useUi((s) => s.sort);
   const reload = useLibrary((s) => s.reload);
-  useEffect(() => {
-    const id = setTimeout(() => void reload(), FACET_DEBOUNCE_MS);
-    return () => clearTimeout(id);
+  // Clear the previous section before the new tab paints.
+  useLayoutEffect(() => {
+    void reload();
   }, [section, facets, sort, reload]);
 }
 

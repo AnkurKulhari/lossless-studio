@@ -43,6 +43,8 @@ class FakeAudio extends EventTarget {
   src = "";
   currentTime = 0;
   duration = 100;
+  volume = 1;
+  seeking = false;
   paused = true;
   ended = false;
   readyState = 4;
@@ -195,6 +197,19 @@ it("discards a pending retry when the voice loads another track", async () => {
 });
 
 describe("gapless handoff", () => {
+  it("does not advance the queue during a seek away from the end", async () => {
+    vi.useFakeTimers();
+    await engine.load(1);
+    engine.setNext(2);
+    vi.advanceTimersByTime(20);
+    el(0).currentTime = 99.98;
+    engine.seek(10);
+    vi.advanceTimersByTime(25);
+    expect(engine.getState().trackId).toBe(1);
+    expect(el(0).currentTime).toBe(10);
+    expect(el(1).paused).toBe(true);
+  });
+
   it("starts the preloaded track just before the current one ends", async () => {
     vi.useFakeTimers();
     const changed: (number | null)[] = [];
@@ -251,6 +266,62 @@ describe("gapless handoff", () => {
     el(0).dispatchEvent(new Event("ended"));
     expect(ended).toHaveBeenCalledWith(1);
     expect(engine.getState().playing).toBe(false);
+  });
+});
+
+describe("Mac desktop media output", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubGlobal("location", { protocol: "tauri:" });
+    vi.stubGlobal("AudioContext", undefined);
+  });
+
+  it("keeps a single stream audible across fullscreen and overlapping seeks", async () => {
+    engine.setVolume(0.8);
+    await engine.load(1);
+    engine.setNext(2);
+    const active = el(0);
+    const src = active.src;
+    expect(active.volume).toBeCloseTo(0.64);
+    engine.seek(10);
+    vi.advanceTimersByTime(20);
+    active.seeking = true;
+    engine.seek(42);
+    vi.advanceTimersByTime(20);
+    active.dispatchEvent(new Event("seeked"));
+    engine.setVolume(0.5);
+    vi.advanceTimersByTime(800);
+    expect(active.volume).toBe(0);
+    active.seeking = false;
+    active.readyState = 2;
+    active.dispatchEvent(new Event("seeked"));
+    vi.advanceTimersByTime(100);
+    expect(active.volume).toBe(0);
+    active.readyState = 4;
+    active.dispatchEvent(new Event("canplay"));
+    vi.advanceTimersByTime(100);
+    window.dispatchEvent(new Event("resize"));
+    document.dispatchEvent(new Event("fullscreenchange"));
+    expect(active).toMatchObject({ src, currentTime: 42, paused: false, volume: 0.25 });
+    expect(el(1)).toMatchObject({ paused: true, volume: 0 });
+    expect(FakeAudio.all).toHaveLength(2);
+  });
+
+  it("applies the volume taper and deck trim without leaving stale fades", async () => {
+    engine.setVolume(0.5);
+    await engine.enterCompare(A, B, "A", { autoplay: true });
+    expect(el(0).volume).toBeCloseTo(0.25 * 10 ** (-6 / 20));
+    expect(el(1).volume).toBe(0);
+    engine.selectDeck("B");
+    vi.advanceTimersByTime(30);
+    expect(el(0).volume).toBe(0);
+    expect(el(1).volume).toBe(0.25);
+    engine.seek(20);
+    vi.advanceTimersByTime(20);
+    await engine.load(3);
+    vi.advanceTimersByTime(800);
+    expect(el(0)).toMatchObject({ paused: true, volume: 0 });
+    expect(el(1)).toMatchObject({ paused: false, volume: 0.25, currentTime: 0 });
   });
 });
 

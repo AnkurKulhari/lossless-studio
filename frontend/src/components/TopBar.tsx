@@ -264,15 +264,14 @@ export function TopBar({ shown, albumCount, results }: TopBarProps) {
   const clearSelection = useUi((s) => s.clearSelection);
   const setBatchOpen = useUi((s) => s.setBatchOpen);
   const phase = useLibrary((s) => s.phase);
-  const loaded = useLibrary((s) => s.items.length);
   const total = useLibrary((s) => s.total);
   const items = useLibrary((s) => s.items);
   const compare = usePlayer((s) => s.compare);
 
-  const loading = phase === "loading";
+  const loading = phase === "idle" || (phase === "loading" && (!items.length || items.length < total));
   const count = view === "albums" && !album ? `${formatCount(albumCount)} albums` : `${formatCount(shown)} tracks`;
   const subtitle = loading
-    ? `Loading ${formatCount(loaded)}${total > loaded ? ` of ${formatCount(total)}` : ""}…`
+    ? (total ? `Loading ${formatCount(items.length)} of ${formatCount(total)} tracks…` : "Loading…")
     : count + (search.trim() ? ` matching “${search.trim()}”` : "");
   const canCompare = selection.size === 2;
   const startCompare = () => {

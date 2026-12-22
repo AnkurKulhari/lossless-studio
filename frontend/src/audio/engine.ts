@@ -1,10 +1,9 @@
 /**
- * Web Audio playback engine.
+ * Streaming playback engine.
  *
  * Audio is streamed from `GET /api/tracks/{id}/stream` (HTTP Range) by two
- * persistent <audio> elements. Each feeds its own GainNode through
- * `MediaElementAudioSourceNode`, then a shared master gain, so a long hi-res
- * file is never decoded into memory in one piece.
+ * persistent <audio> elements. The Mac app uses native media output. Other
+ * platforms route each element through a GainNode and a shared master gain.
  *
  *   single mode   One voice plays; the other preloads the next track and takes
  *                 over a few milliseconds before the first one ends.
@@ -47,8 +46,9 @@ type Listener = (trackId: number | null) => void;
 
 interface Voice {
   el: HTMLAudioElement;
-  node: MediaElementAudioSourceNode;
-  gain: GainNode;
+  gain: GainNode | null;
+  level: number;
+  fade: ReturnType<typeof setInterval> | null;
   trackId: number | null;
   failed: boolean;
   /** Still playing the tail of a finished handoff; cannot be reused until it ends. */
@@ -63,7 +63,7 @@ const VOLUME_TIME_CONSTANT_S = 0.015;
 /** Seeks: fade out this fast, wait SEEK_DUCK_MS (4 time constants, under 2 % level), then jump. */
 const SEEK_DUCK_TIME_CONSTANT_S = 0.004;
 const SEEK_DUCK_MS = 16;
-/** Restore the volume even if the element never reports `seeked` (e.g. it was unloaded). */
+/** Check for a playable stream even if the element never reports `seeked`. */
 const SEEK_RESTORE_FALLBACK_MS = 600;
 
 /**
@@ -177,29 +177,37 @@ export class AudioEngine {
 
   // -- setup ----------------------------------------------------------------
 
-  private ensureContext(): AudioContext {
-    if (this.ctx) return this.ctx;
-    const ctx = new AudioContext({ latencyHint: "playback" });
-    const master = ctx.createGain();
-    master.gain.setValueAtTime(volumeToGain(this.volume), ctx.currentTime);
-    master.connect(ctx.destination);
-    this.ctx = ctx;
-    this.master = master;
-    this.voices = [0, 1].map((i) => this.createVoice(ctx, master, i));
-    return ctx;
+  private preparePlayback(): void {
+    if (!this.voices.length) {
+      // Keep the Mac webview's media decoder connected directly to the output across
+      // seeks and fullscreen transitions, without a second Web Audio rendering clock.
+      const native = location.protocol === "tauri:" || ("__TAURI_INTERNALS__" in window && navigator.platform.startsWith("Mac"));
+      if (!native) {
+        const ctx = new AudioContext({ latencyHint: "playback" });
+        const master = ctx.createGain();
+        master.gain.setValueAtTime(volumeToGain(this.volume), ctx.currentTime);
+        master.connect(ctx.destination);
+        this.ctx = ctx;
+        this.master = master;
+      }
+      this.voices = [0, 1].map((i) => this.createVoice(i));
+    }
+    void this.ctx?.resume();
   }
 
-  private createVoice(ctx: AudioContext, master: GainNode, index: number): Voice {
+  private createVoice(index: number): Voice {
     const el = new Audio();
-    // Needed when the backend is another origin (the packaged desktop app): Web Audio mutes
-    // cross-origin media that was not loaded in CORS mode. Same-origin loads are unaffected.
     el.crossOrigin = "anonymous";
     el.preload = "auto";
-    const node = ctx.createMediaElementSource(el);
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0, ctx.currentTime);
-    node.connect(gain).connect(master);
-    const voice: Voice = { el, node, gain, trackId: null, failed: false, draining: false, retries: 0 };
+    let gain = null;
+    if (this.ctx && this.master) {
+      gain = this.ctx.createGain();
+      gain.gain.setValueAtTime(0, this.ctx.currentTime);
+      this.ctx.createMediaElementSource(el).connect(gain).connect(this.master);
+    } else {
+      el.volume = 0;
+    }
+    const voice: Voice = { el, gain, level: 0, fade: null, trackId: null, failed: false, draining: false, retries: 0 };
     el.addEventListener("playing", () => (voice.retries = 0));
     el.addEventListener("seeked", () => this.onSeeked(index));
 
@@ -207,7 +215,11 @@ export class AudioEngine {
     el.addEventListener("error", () => this.onError(index));
     el.addEventListener("waiting", () => this.isAudible(index) && this.set({ buffering: true }));
     for (const type of ["playing", "canplay"] as const) {
-      el.addEventListener(type, () => this.isAudible(index) && this.set({ buffering: false }));
+      el.addEventListener(type, () => {
+        if (!this.isAudible(index)) return;
+        this.set({ buffering: false });
+        if (this.seekTarget !== null) this.onSeeked(index);
+      });
     }
     el.addEventListener("durationchange", () => {
       if (this.isAudible(index) && Number.isFinite(el.duration)) this.set({ duration: el.duration });
@@ -248,12 +260,47 @@ export class AudioEngine {
   }
 
   private setGain(voice: Voice, target: number, immediate: boolean): void {
+    if (!voice.gain) {
+      voice.level = target;
+      this.setNativeVolume(voice, immediate ? 0 : GAIN_TIME_CONSTANT_S);
+      return;
+    }
     const param = voice.gain.gain;
     const now = this.ctx?.currentTime ?? 0;
     if (immediate) {
       param.cancelScheduledValues(now);
       param.setValueAtTime(target, now);
     } else rampTo(param, target, now, GAIN_TIME_CONSTANT_S);
+  }
+
+  private setNativeVolume(voice: Voice, timeConstant: number): void {
+    if (voice.fade !== null) clearInterval(voice.fade);
+    voice.fade = null;
+    const target = this.ducked ? 0 : volumeToGain(this.volume) * voice.level;
+    const from = voice.el.volume;
+    if (!timeConstant || voice.el.paused || from === target) {
+      voice.el.volume = target;
+      return;
+    }
+    const start = performance.now();
+    voice.fade = setInterval(() => {
+      const elapsed = (performance.now() - start) / (timeConstant * 1000);
+      if (elapsed >= 4) {
+        clearInterval(voice.fade!);
+        voice.fade = null;
+        voice.el.volume = target;
+      } else {
+        voice.el.volume = target + (from - target) * Math.exp(-elapsed);
+      }
+    }, 4);
+  }
+
+  private updateVolume(timeConstant: number): void {
+    if (this.ctx && this.master) {
+      rampTo(this.master.gain, this.ducked ? 0 : volumeToGain(this.volume), this.ctx.currentTime, timeConstant);
+    } else {
+      for (const voice of this.voices) this.setNativeVolume(voice, timeConstant);
+    }
   }
 
   private assign(voice: Voice, trackId: number): void {
@@ -287,8 +334,7 @@ export class AudioEngine {
 
   /** Make `trackId` the audible track, optionally starting it at `startAt` seconds. */
   async load(trackId: number, opts: { autoplay?: boolean; startAt?: number } = {}): Promise<void> {
-    const ctx = this.ensureContext();
-    void ctx.resume();
+    this.preparePlayback();
     this.token++;
     this.cancelSeek();
     if (this.state.mode === "compare") this.leaveCompare();
@@ -340,8 +386,7 @@ export class AudioEngine {
   }
 
   async play(): Promise<void> {
-    const ctx = this.ensureContext();
-    void ctx.resume();
+    this.preparePlayback();
     try {
       if (this.state.mode === "single") {
         const v = this.audible();
@@ -369,8 +414,8 @@ export class AudioEngine {
   }
 
   /**
-   * Jump to `seconds`. While audio is playing, the master gain fades out for SEEK_DUCK_MS first and
-   * fades back in when the element reports `seeked`, so the jump is silent instead of a click.
+   * Jump to `seconds`. Fade out for SEEK_DUCK_MS first and fade back in only
+   * when the new position is playable.
    * Seeks that arrive during the fade are merged: only the latest position is applied.
    */
   seek(seconds: number): void {
@@ -379,7 +424,7 @@ export class AudioEngine {
     if (this.seekVoices().length === 0) return;
     this.seekTarget = t;
     this.notifySeek(t);
-    if (!this.ctx || !this.master || !this.state.playing) {
+    if (!this.state.playing) {
       // Nothing is audible, so there is nothing to fade.
       this.applySeek(t);
       return;
@@ -387,7 +432,7 @@ export class AudioEngine {
     if (this.seekTimer !== null) return; // a fade is already running; it will apply `seekTarget`
     if (!this.ducked) {
       this.ducked = true;
-      rampTo(this.master.gain, 0, this.ctx.currentTime, SEEK_DUCK_TIME_CONSTANT_S);
+      this.updateVolume(SEEK_DUCK_TIME_CONSTANT_S);
     }
     this.seekTimer = setTimeout(() => {
       this.seekTimer = null;
@@ -402,16 +447,20 @@ export class AudioEngine {
   }
 
   private applySeek(t: number): void {
-    for (const v of this.seekVoices()) v.el.currentTime = t;
+    for (const v of this.seekVoices()) {
+      if (!v.gain && this.ducked) this.setNativeVolume(v, 0);
+      v.el.currentTime = t;
+    }
     if (this.seekFallback !== null) clearTimeout(this.seekFallback);
-    this.seekFallback = setTimeout(() => this.finishSeek(), SEEK_RESTORE_FALLBACK_MS);
+    this.seekFallback = setTimeout(() => this.onSeeked(this.audibleIndex()), SEEK_RESTORE_FALLBACK_MS);
   }
 
   private onSeeked(index: number): void {
     if (!this.isAudible(index)) return; // only the audible voice decides when sound comes back
-    if (this.seekTimer !== null) return; // a newer seek is still fading out
+    const el = this.voices[index]!.el;
+    if (this.seekTimer !== null || el.seeking || (el.readyState < 3 && !el.ended)) return;
     this.finishSeek();
-    this.notifySeek(this.voices[index]!.el.currentTime);
+    this.notifySeek(el.currentTime);
   }
 
   /** Stop reporting the seek target and bring the volume back. */
@@ -420,10 +469,10 @@ export class AudioEngine {
     if (this.seekFallback !== null) clearTimeout(this.seekFallback);
     this.seekFallback = null;
     this.seekTarget = null;
-    if (this.ducked && this.ctx && this.master) {
-      rampTo(this.master.gain, volumeToGain(this.volume), this.ctx.currentTime, VOLUME_TIME_CONSTANT_S);
+    if (this.ducked) {
+      this.ducked = false;
+      this.updateVolume(VOLUME_TIME_CONSTANT_S);
     }
-    this.ducked = false;
   }
 
   /** Drop any seek in flight (a new track was loaded) and restore the volume at once. */
@@ -436,9 +485,7 @@ export class AudioEngine {
   setVolume(volume: number): void {
     this.volume = volume;
     // During a seek fade the new volume is applied when the fade ends.
-    if (this.ctx && this.master && !this.ducked) {
-      rampTo(this.master.gain, volumeToGain(volume), this.ctx.currentTime, VOLUME_TIME_CONSTANT_S);
-    }
+    if (!this.ducked) this.updateVolume(VOLUME_TIME_CONSTANT_S);
   }
 
   // -- A/B comparison -------------------------------------------------------
@@ -448,9 +495,8 @@ export class AudioEngine {
    * audible. The shared timeline carries over from whatever is playing.
    */
   async enterCompare(a: TrackRef, b: TrackRef, active: Deck, opts: { autoplay?: boolean } = {}): Promise<void> {
-    const ctx = this.ensureContext();
+    this.preparePlayback();
     this.cancelSeek();
-    void ctx.resume();
     const token = ++this.token;
 
     const wasPlaying = this.state.playing;
@@ -572,6 +618,7 @@ export class AudioEngine {
   // -- timers and media events ---------------------------------------------
 
   private tick(): void {
+    if (this.seekTarget !== null || this.audible()?.el.seeking) return;
     if (this.state.mode === "compare") {
       if (++this.ticks % DRIFT_CHECK_EVERY_TICKS === 0) this.alignInactive();
       return;

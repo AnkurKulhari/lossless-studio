@@ -1,4 +1,5 @@
-import type { ReactNode } from "react";import { AlertCircle, FolderSearch, SearchX } from "lucide-react";
+import type { ReactNode } from "react";
+import { AlertCircle, FolderSearch, SearchX } from "lucide-react";
 import { isFacetActive } from "../lib/query";
 import { useLibrary } from "../state/library";
 import { useUi } from "../state/ui";
@@ -20,22 +21,6 @@ function Message({ icon, title, children, action }: { icon: ReactNode; title: st
   );
 }
 
-function Skeleton() {
-  return (
-    <div className="flex-1 space-y-1 overflow-hidden px-2 py-2" aria-busy="true" aria-label="Loading library">
-      {Array.from({ length: 14 }, (_, i) => (
-        <div key={i} className="flex h-[52px] items-center gap-3 px-2">
-          <div className="skeleton size-9 rounded" />
-          <div className="flex-1 space-y-1.5">
-            <div className="skeleton h-3 w-1/3 rounded" />
-            <div className="skeleton h-2.5 w-1/5 rounded" />
-          </div>
-        </div>
-      ))}
-    </div>
-  );
-}
-
 export function Library() {
   const tracks = useVisibleTracks();
   const albums = useAlbums(tracks);
@@ -51,6 +36,8 @@ export function Library() {
   const resetFacets = useUi((s) => s.resetFacets);
   const setSearch = useUi((s) => s.setSearch);
 
+  const grid = view === "albums" && !albumFilter;
+  const loading = (phase === "idle" || phase === "loading") && (grid ? albums : tracks).length === 0;
   let body: ReactNode;
   if (phase === "error" && itemCount === 0) {
     body = (
@@ -70,8 +57,8 @@ export function Library() {
         {error}
       </Message>
     );
-  } else if (tracks.length === 0 && phase === "loading") {
-    body = <Skeleton />;
+  } else if (loading) {
+    body = grid ? <AlbumGrid key="loading" albums={[]} loading /> : <TrackList key="loading" tracks={[]} loading />;
   } else if (tracks.length === 0) {
     const filtered = search.trim() !== "" || isFacetActive(facets);
     body = filtered ? (
@@ -95,7 +82,7 @@ export function Library() {
         Open the folder scanner in the left rail to index and analyze your lossless files.
       </Message>
     );
-  } else if (view === "albums" && !albumFilter) {
+  } else if (grid) {
     body =
       albums.length > 0 ? (
         <AlbumGrid albums={albums} />
