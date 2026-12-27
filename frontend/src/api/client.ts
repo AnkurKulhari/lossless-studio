@@ -2,6 +2,8 @@ import type {
   AnalysisReport,
   ArtworkFetchOut,
   ArtworkUndoOut,
+  LibraryHealth,
+  LyricsBody,
   LyricsLookupOut,
   LyricsOut,
   BatchTagsResponse,
@@ -70,6 +72,9 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  libraryHealth(signal?: AbortSignal): Promise<LibraryHealth> {
+    return request("/api/library/health", { signal });
+  },
   listTracks(params: URLSearchParams, signal?: AbortSignal): Promise<TrackPage> {
     return request(`/api/tracks?${params.toString()}`, { signal });
   },
@@ -90,17 +95,34 @@ export const api = {
       body: JSON.stringify({ path }),
     });
   },
+  waveform(id: number, signal?: AbortSignal): Promise<number[]> {
+    return request(`/api/tracks/${id}/waveform`, { signal });
+  },
+  lookupMetadata(id: number, source: "library" | "acoustid" | "itunes", term?: string): Promise<TagUpdate[]> {
+    return request(`/api/tracks/${id}/metadata/lookup`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source, term }),
+    });
+  },
+  previewLyrics(text: string): Promise<LyricsBody> {
+    return request("/api/lyrics/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+  },
   lyrics(id: number, signal?: AbortSignal): Promise<LyricsOut> {
     return request(`/api/tracks/${id}/lyrics`, { signal });
   },
   lookupLyrics(id: number, signal?: AbortSignal): Promise<LyricsLookupOut> {
     return request(`/api/tracks/${id}/lyrics/lookup`, { method: "POST", signal });
   },
-  saveLyrics(id: number, text: string): Promise<LyricsOut> {
+  saveLyrics(id: number, text: string, expected: string): Promise<LyricsOut> {
     return request(`/api/tracks/${id}/lyrics`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({ text, expected }),
     });
   },
   fetchArtwork(trackId: number): Promise<ArtworkFetchOut> {
@@ -122,7 +144,11 @@ export const api = {
   },
 };
 
-export const coverUrl = (albumId: number, version?: string): string =>
-  `${API_BASE}/api/albums/${albumId}/cover${version ? `?v=${encodeURIComponent(version)}` : ""}`;
+export function coverUrl(albumId: number, version?: string, thumbnail = false): string {
+  const params = new URLSearchParams();
+  if (version) params.set("v", version);
+  if (thumbnail) params.set("thumbnail", "true");
+  return `${API_BASE}/api/albums/${albumId}/cover${params.size ? `?${params}` : ""}`;
+}
 export const streamUrl = (trackId: number): string => `${API_BASE}/api/tracks/${trackId}/stream`;
 export const SCAN_STREAM_URL = `${API_BASE}/api/scan/status?stream=true`;

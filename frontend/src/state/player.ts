@@ -1,8 +1,10 @@
 import { create } from "zustand";
 import { engine, type TrackRef } from "../audio/engine";
+import { hasCoreAudio, useOutput } from "../audio/output";
 import type { Track } from "../api/types";
 import type { Deck } from "../lib/loudness";
 import { toast } from "./toasts";
+import { moveItem } from "./collections";
 
 export type Repeat = "off" | "all" | "one";
 
@@ -13,16 +15,18 @@ const ref = (t: Track): TrackRef => ({ id: t.id, lufs: t.integrated_lufs });
 
 function loadVolume(): number {
   try {
-    const v = Number(localStorage.getItem(VOLUME_KEY));
-    return Number.isFinite(v) && v > 0 && v <= 1 ? v : 0.8;
-  } catch {
+    const v = Number(localStorage.getItem(VOLUME_KEY) ?? 0.8);
+    return Number.isFinite(v) && v >= 0 && v <= 1 ? v : 0.8;
+  } catch (err) {
+    console.warn("Could not load volume", err);
     return 0.8;
   }
 }
 
-/** Index to preload after `index`, or `null` when playback should stop (or repeat the track). */
+/** Core Audio can join a second copy of the same song at the exact last frame. */
 export function followingIndex(length: number, index: number, repeat: Repeat): number | null {
-  if (length === 0 || repeat === "one") return null;
+  if (length === 0) return null;
+  if (repeat === "one") return hasCoreAudio ? index : null;
   if (index + 1 < length) return index + 1;
   return repeat === "all" ? 0 : null;
 }
@@ -49,6 +53,11 @@ interface PlayerStore {
   decks: Record<Deck, Track | null>;
 
   playTracks: (tracks: Track[], startIndex: number) => void;
+  enqueue: (tracks: Track[], next?: boolean) => void;
+  moveUpcoming: (from: number, to: number) => void;
+  removeUpcoming: (index: number) => void;
+  clearUpcoming: () => void;
+  restore: (session: PlaybackSession) => void;
   /** Play the queue item at `index` without reordering the queue. */
   jumpTo: (index: number) => void;
   togglePlay: () => void;
@@ -67,18 +76,26 @@ interface PlayerStore {
   compare: (a: Track, b: Track) => void;
 }
 
+export type PlaybackSession = Pick<PlayerStore, "queue" | "ordered" | "index" | "shuffle" | "repeat"> & { seconds: number };
+
 export const usePlayer = create<PlayerStore>((set, get) => {
   const preloadNext = () => {
     const { queue, index, repeat } = get();
     const i = followingIndex(queue.length, index, repeat);
-    engine.setNext(i === null ? null : queue[i]!.id);
+    engine.setNext(i === null ? null : queue[i]!);
   };
 
-  const playIndex = (index: number) => {
-    const track = get().queue[index];
+  const playIndex = (index: number, changes: Partial<PlayerStore> = {}, startAt?: number) => {
+    const track = (changes.queue ?? get().queue)[index];
     if (!track) return;
-    set({ index, nowPlaying: track });
-    void engine.load(track.id, { autoplay: true });
+    set({ ...changes, index, nowPlaying: track });
+    void engine.load(track, startAt === undefined ? { autoplay: true } : { autoplay: false, startAt });
+    preloadNext();
+  };
+
+  const editUpcoming = (queue: Track[], ordered: Track[]) => {
+    if (engine.getState().mode === "compare") return;
+    set({ queue, ordered: get().shuffle ? ordered : queue });
     preloadNext();
   };
 
@@ -92,18 +109,60 @@ export const usePlayer = create<PlayerStore>((set, get) => {
     volume: loadVolume(),
     decks: { A: null, B: null },
 
-    playTracks: (tracks, startIndex) => {
+    restore: ({ seconds, ...session }) => {
+      if (!get().nowPlaying) playIndex(session.index, session, seconds);
+    },
+
+    playTracks: (items, startIndex) => {
+      // Each occurrence needs its own identity when a playlist repeats a song.
+      const tracks = items.map((t) => ({ ...t }));
       const start = tracks[startIndex];
       if (!start) return;
       const { shuffle } = get();
       if (shuffle) {
         const rest = tracks.filter((_, i) => i !== startIndex);
-        set({ ordered: tracks, queue: [start, ...shuffled(rest)] });
-        playIndex(0);
+        playIndex(0, { ordered: tracks, queue: [start, ...shuffled(rest)] });
       } else {
-        set({ ordered: tracks, queue: tracks });
-        playIndex(startIndex);
+        playIndex(startIndex, { ordered: tracks, queue: tracks });
       }
+    },
+
+    enqueue: (tracks, next = false) => {
+      if (!tracks.length) return;
+      if (engine.getState().mode === "compare") {
+        toast.info("Exit A/B comparison to edit the queue.");
+        return;
+      }
+      const { queue, index, ordered, repeat } = get();
+      const added = tracks.map((t) => ({ ...t }));
+      if (!queue.length) {
+        playIndex(0, { queue: added, ordered: added }, 0);
+      } else {
+        const insert = (list: Track[], at: number) => next
+          ? [...list.slice(0, at + 1), ...added, ...list.slice(at + 1)]
+          : [...list, ...added];
+        if (next && repeat === "one") set({ repeat: "off" });
+        editUpcoming(insert(queue, index), insert(ordered, ordered.indexOf(queue[index]!)));
+      }
+      toast.success(next ? "Queued to play next" : "Added to queue");
+    },
+
+    moveUpcoming: (from, to) => {
+      const { index, queue, ordered } = get();
+      if (from > index && to > index) editUpcoming(moveItem(queue, from, to), ordered);
+    },
+
+    removeUpcoming: (i) => {
+      const { index, queue, ordered } = get();
+      if (i <= index || !queue[i]) return;
+      editUpcoming(queue.filter((_, j) => i !== j), ordered.filter((t) => t !== queue[i]));
+    },
+
+    clearUpcoming: () => {
+      const { index, queue, ordered } = get();
+      const kept = queue.slice(0, index + 1);
+      const entries = new Set(kept);
+      editUpcoming(kept, ordered.filter((t) => entries.has(t)));
     },
 
     jumpTo: (index) => {
@@ -143,8 +202,8 @@ export const usePlayer = create<PlayerStore>((set, get) => {
       set({ volume });
       try {
         localStorage.setItem(VOLUME_KEY, String(volume));
-      } catch {
-        /* storage unavailable: volume just won't persist */
+      } catch (err) {
+        console.warn("Could not save volume", err);
       }
     },
 
@@ -156,7 +215,7 @@ export const usePlayer = create<PlayerStore>((set, get) => {
         set({ shuffle: true, ordered: queue, queue: current ? [current, ...shuffled(rest)] : [], index: 0 });
       } else {
         const restored = ordered.length ? ordered : queue;
-        const i = current ? restored.findIndex((t) => t.id === current.id) : -1;
+        const i = current ? restored.indexOf(current) : -1;
         set({ shuffle: false, queue: restored, index: Math.max(0, i) });
       }
       if (engine.getState().mode === "single") preloadNext();
@@ -200,6 +259,11 @@ export const usePlayer = create<PlayerStore>((set, get) => {
     },
 
     startCompare: (deck = "A", autoplay) => {
+      const { uid, mode, matchRate } = useOutput.getState().settings;
+      if (hasCoreAudio && (uid || mode !== "shared" || matchRate)) {
+        toast.info("A/B uses shared system audio. Choose System default, Shared and turn off rate matching in Settings.");
+        return;
+      }
       const { A, B } = get().decks;
       if (!A || !B) {
         toast.info("Add a track to both Deck A and Deck B to compare.");
@@ -215,7 +279,7 @@ export const usePlayer = create<PlayerStore>((set, get) => {
       const { decks } = get();
       const keep = decks[active] ? active : active === "A" ? "B" : "A";
       const track = decks[keep];
-      engine.exitCompare(keep);
+      engine.exitCompare(keep, track ?? undefined);
       if (!track) return;
       const { queue } = get();
       const i = queue.findIndex((t) => t.id === track.id);
@@ -250,7 +314,7 @@ engine.on("trackchange", (trackId) => {
   if (i < 0) return;
   usePlayer.setState({ index: i, nowPlaying: queue[i]! });
   const following = followingIndex(queue.length, i, repeat);
-  engine.setNext(following === null ? null : queue[following]!.id);
+  engine.setNext(following === null ? null : queue[following]!);
 });
 
 engine.on("ended", () => {
@@ -261,7 +325,8 @@ engine.on("ended", () => {
   }
   if (!nowPlaying) return;
   if (repeat === "one") {
-    void engine.load(nowPlaying.id, { autoplay: true });
+    void engine.load(nowPlaying, { autoplay: true });
+    if (hasCoreAudio) engine.setNext(nowPlaying);
     return;
   }
   const i = followingIndex(queue.length, index, repeat);
@@ -271,9 +336,9 @@ engine.on("ended", () => {
   }
   // The preloaded handoff did not happen in time (e.g. a throttled background tab).
   usePlayer.setState({ index: i, nowPlaying: queue[i]! });
-  void engine.load(queue[i]!.id, { autoplay: true });
+  void engine.load(queue[i]!, { autoplay: true });
   const after = followingIndex(queue.length, i, repeat);
-  engine.setNext(after === null ? null : queue[after]!.id);
+  engine.setNext(after === null ? null : queue[after]!);
 });
 
 function get() {

@@ -140,12 +140,9 @@ html[data-tauri] .np-top {
   padding-left: 88px;
 }
 
-/* Now Playing open/close (NowPlaying.tsx). Only transform and opacity animate; these rules keep
-   every frame composite-only on WebKit (Intel Macs especially) and switch off once it settles.
-   The view keeps one layer for its whole life (will-change on .np-root); the artwork and content
-   blocks are promoted by their own animations. */
-/* Nothing else re-filters while the view moves (the background canvas also holds still). */
-.np-root.np-animating .np-vol {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
+.lyrics-scroll {
+  scrollbar-width: none;
+}
+.lyrics-scroll::-webkit-scrollbar {
+  display: none;
 }

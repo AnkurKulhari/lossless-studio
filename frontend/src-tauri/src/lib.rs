@@ -15,6 +15,9 @@
 //!   started is sent SIGTERM so uvicorn can shut down cleanly (SIGKILL after a grace period). A
 //!   backend that was already running is left alone.
 
+#[cfg(target_os = "macos")]
+mod media;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -201,8 +204,52 @@ fn stop_backend(app: &AppHandle) {
     }
 }
 
+// Restrict exports to new M3U8 files in Downloads. Never replace an existing playlist.
+fn write_playlist(dir: &std::path::Path, name: &str, paths: &[String]) -> std::io::Result<PathBuf> {
+    if paths.iter().any(|p| !p.starts_with('/') || p.contains(['\r', '\n', '\0'])) {
+        return Err(std::io::Error::other("Expected absolute local music paths"));
+    }
+    let stem: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !"/\\:".contains(*c))
+        .take(60)
+        .collect();
+    let stem = stem.trim().trim_start_matches('.');
+    let stem = if stem.is_empty() { "Playlist" } else { stem };
+    for n in 1..=1000 {
+        let suffix = if n == 1 { String::new() } else { format!(" ({n})") };
+        let path = dir.join(format!("{stem}{suffix}.m3u8"));
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => {
+                file.write_all(format!("#EXTM3U\n{}\n", paths.join("\n")).as_bytes())?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("Choose another playlist name"))
+}
+
+#[tauri::command]
+fn export_playlist(app: AppHandle, name: String, paths: Vec<String>) -> Result<String, String> {
+    let dir = app.path().download_dir().map_err(|e| e.to_string())?;
+    write_playlist(&dir, &name, &paths)
+        .map(|file| file.display().to_string())
+        .map_err(|e| e.to_string())
+}
+
 pub fn run() {
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        export_playlist,
+        media::audio_command,
+        media::update_media
+    ]);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.invoke_handler(tauri::generate_handler![export_playlist]);
+    let app = builder
         .manage(Backend(Mutex::new(None)))
         .setup(|app| {
             if backend_responds() {
@@ -222,6 +269,8 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if window.label() == MAIN_WINDOW && matches!(event, WindowEvent::Destroyed) {
+                #[cfg(target_os = "macos")]
+                media::shutdown_audio();
                 stop_backend(window.app_handle());
             }
         })
@@ -231,6 +280,8 @@ pub fn run() {
     app.run(|app, event| {
         // Also covers Cmd+Q and any exit that does not go through the window.
         if matches!(event, RunEvent::Exit) {
+            #[cfg(target_os = "macos")]
+            media::shutdown_audio();
             stop_backend(app);
         }
     });
@@ -240,6 +291,22 @@ pub fn run() {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn playlist_exports_are_local_and_never_overwrite() {
+        let dir = std::env::temp_dir().join(format!("studio-playlist-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let tracks = ["/Music/été.flac".to_owned()];
+        let first = write_playlist(&dir, "../Mix", &tracks).unwrap();
+        let second = write_playlist(&dir, "Mix", &[]).unwrap();
+        assert_eq!(first, dir.join("Mix.m3u8"));
+        assert_eq!(second, dir.join("Mix (2).m3u8"));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "#EXTM3U\n/Music/été.flac\n");
+        assert!(write_playlist(&dir, "Mix", &["/t\nhttp://example.org".to_owned()]).is_err());
+        std::fs::remove_file(first).unwrap();
+        std::fs::remove_file(second).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     /// Serve one canned HTTP response on a free port and return its address.
     fn serve_once(response: &'static str) -> SocketAddr {

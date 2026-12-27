@@ -45,6 +45,11 @@ export interface TrackPage {
   items: Track[];
 }
 
+export interface LibraryHealth {
+  missing_artwork: number[];
+  duplicates: { match: "pcm" | "chromaprint" | "analysis"; track_ids: number[] }[];
+}
+
 export type JobStatus = "queued" | "running" | "completed" | "failed";
 
 export interface ScanJob {

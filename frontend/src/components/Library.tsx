@@ -1,9 +1,9 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { AlertCircle, FolderSearch, SearchX } from "lucide-react";
 import { isFacetActive } from "../lib/query";
 import { useLibrary } from "../state/library";
 import { useUi } from "../state/ui";
-import { useAlbums, useVisibleTracks } from "../state/visible";
+import { albumsFor, useVisibleTracks } from "../state/visible";
 import { AlbumGrid } from "./AlbumGrid";
 import { TopBar } from "./TopBar";
 import { TrackList } from "./TrackList";
@@ -21,13 +21,25 @@ function Message({ icon, title, children, action }: { icon: ReactNode; title: st
   );
 }
 
+/** Preserve the last virtualized rows of each layout when switching tabs. */
+function LibraryView({ children }: { children: ReactNode }) {
+  const [last, setLast] = useState(children);
+  if (children && children !== last) setLast(children);
+  if (!last) return null;
+  return (
+    <div inert={!children} className={`absolute inset-0 flex flex-col [contain:paint] will-change-opacity ${children ? "" : "pointer-events-none opacity-0"}`}>
+      {last}
+    </div>
+  );
+}
+
 export function Library() {
   const tracks = useVisibleTracks();
-  const albums = useAlbums(tracks);
   const phase = useLibrary((s) => s.phase);
   const error = useLibrary((s) => s.error);
   const reload = useLibrary((s) => s.reload);
   const itemCount = useLibrary((s) => s.items.length);
+  const section = useUi((s) => s.section);
   const view = useUi((s) => s.view);
   const setView = useUi((s) => s.setView);
   const albumFilter = useUi((s) => s.albumFilter);
@@ -37,10 +49,11 @@ export function Library() {
   const setSearch = useUi((s) => s.setSearch);
 
   const grid = view === "albums" && !albumFilter;
+  const albums = grid ? albumsFor(tracks) : [];
   const loading = (phase === "idle" || phase === "loading") && (grid ? albums : tracks).length === 0;
-  let body: ReactNode;
+  let message: ReactNode;
   if (phase === "error" && itemCount === 0) {
-    body = (
+    message = (
       <Message
         icon={<AlertCircle size={22} />}
         title="Can't load your library"
@@ -57,11 +70,9 @@ export function Library() {
         {error}
       </Message>
     );
-  } else if (loading) {
-    body = grid ? <AlbumGrid key="loading" albums={[]} loading /> : <TrackList key="loading" tracks={[]} loading />;
-  } else if (tracks.length === 0) {
+  } else if (!loading && tracks.length === 0) {
     const filtered = search.trim() !== "" || isFacetActive(facets);
-    body = filtered ? (
+    message = filtered ? (
       <Message
         icon={<SearchX size={22} />}
         title="No matches"
@@ -82,35 +93,34 @@ export function Library() {
         Open the folder scanner in the left rail to index and analyze your lossless files.
       </Message>
     );
-  } else if (grid) {
-    body =
-      albums.length > 0 ? (
-        <AlbumGrid albums={albums} />
-      ) : (
-        <Message
-          icon={<FolderSearch size={22} />}
-          title="No albums in this selection"
-          action={
-            <button
-              type="button"
-              onClick={() => setView("list")}
-              className="h-8 rounded-lg bg-white/10 px-4 text-[13px] font-medium text-white transition hover:bg-white/20"
-            >
-              Show as track list
-            </button>
-          }
-        >
-          These tracks have no album tag, so they can only appear in the track list.
-        </Message>
-      );
-  } else {
-    body = <TrackList tracks={tracks} />;
+  } else if (!loading && grid && albums.length === 0) {
+    message = (
+      <Message
+        icon={<FolderSearch size={22} />}
+        title="No albums in this selection"
+        action={
+          <button
+            type="button"
+            onClick={() => setView("list")}
+            className="h-8 rounded-lg bg-white/10 px-4 text-[13px] font-medium text-white transition hover:bg-white/20"
+          >
+            Show as track list
+          </button>
+        }
+      >
+        These tracks have no album tag, so they can only appear in the track list.
+      </Message>
+    );
   }
 
   return (
     <>
       <TopBar shown={tracks.length} albumCount={albums.length} results={tracks} />
-      {body}
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        {message}
+        <LibraryView>{!message && grid && <AlbumGrid albums={albums} loading={loading} />}</LibraryView>
+        <LibraryView>{!message && !grid && <TrackList key={albumFilter?.id ?? section} tracks={tracks} loading={loading} />}</LibraryView>
+      </div>
     </>
   );
 }

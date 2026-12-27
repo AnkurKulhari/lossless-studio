@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import threading
 import time
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
@@ -23,6 +24,7 @@ from mutagen.flac import FLAC, Picture
 from mutagen.id3 import TALB, TCON, TIT2, TPE1, TPE2, TRCK
 from mutagen.mp4 import MP4
 from mutagen.wave import WAVE
+from PIL import Image
 
 import backend.db.scanner as scanner_mod
 import backend.db.tagger as tagger_mod
@@ -452,24 +454,56 @@ def _wait_until(predicate, timeout=20.0, what="condition"):
 
 
 def test_watcher_indexes_new_files_and_drops_deleted_ones(client, music):
+    fixtures = music / "frontend/src-tauri/target/audio-test"
+    fixtures.mkdir(parents=True)
+    shutil.copyfile(music / "rock/a.flac", fixtures / "sample16.flac")
     scan(client, music, watch=True)
+    assert "sample16.flac" not in tracks(client)
     assert client.get("/api/scan/status").json()["watching"] == [str(music)]
 
+    shutil.copyfile(music / "rock/a.flac", fixtures / "sample24.flac")
     x = sig.white_noise(SECONDS, RATE, rms_dbfs=-22, seed=11)
-    sig.write_pcm(music / "rock" / "live.flac", sig.quantize(x, 16), 16, RATE, "FLAC")
-    _wait_until(lambda: "live.flac" in tracks(client), what="new file to be indexed")
-    assert tracks(client)["live.flac"]["status"] == "ok"
+    sig.write_pcm(music / "rock" / "sample16.flac", sig.quantize(x, 16), 16, RATE, "FLAC")
+    _wait_until(lambda: "sample16.flac" in tracks(client), what="new file to be indexed")
+    assert tracks(client)["sample16.flac"]["status"] == "ok"
 
     (music / "jazz" / "d.flac").unlink()
     _wait_until(lambda: "d.flac" not in tracks(client), what="deleted file to be removed")
 
     shutil.rmtree(music / "rock")
-    _wait_until(lambda: not {"a.flac", "b.flac", "live.flac"} & set(tracks(client)), what="folder removal")
+    _wait_until(lambda: not {"a.flac", "b.flac", "sample16.flac"} & set(tracks(client)), what="folder removal")
+    assert "sample24.flac" not in tracks(client)
 
 
 # ---------------------------------------------------------------------------
 # Listing: pagination, sorting, filtering
 # ---------------------------------------------------------------------------
+
+
+def test_health_uses_album_art_and_distinguishes_audio_matches(client, music):
+    shutil.copyfile(music / "rock/a.flac", music / "copy.flac")
+    shutil.copyfile(music / "jazz/c.wav", music / "copy.wav")
+    scan(client, music)
+    ids = {name: row["id"] for name, row in tracks(client).items()}
+    with client.app.state.lossless.db.write() as conn:
+        conn.execute("UPDATE tracks SET chromaprint = 'same' WHERE id IN (?, ?)", (ids["a.flac"], ids["copy.flac"]))
+        conn.execute("UPDATE tracks SET chromaprint = 'intro' WHERE id IN (?, ?, ?)",
+                     (ids["c.wav"], ids["d.flac"], ids["b.flac"]))
+        conn.execute("UPDATE tracks SET duration_sec = 200 WHERE id = ?", (ids["b.flac"],))
+    result = client.get("/api/library/health")
+    assert result.status_code == 200
+    data = result.json()
+    # b.flac has no embedded art but shares its album's cover with a.flac.
+    assert set(data["missing_artwork"]) == {ids[name] for name in ("c.wav", "copy.wav", "d.flac", "e.caf")}
+    assert len(data["duplicates"]) == 3
+    assert {group["match"]: set(group["track_ids"]) for group in data["duplicates"]} == {
+        "pcm": {ids["a.flac"], ids["copy.flac"]},
+        "chromaprint": {ids["c.wav"], ids["d.flac"]},
+        "analysis": {ids["c.wav"], ids["copy.wav"]},
+    }
+    with client.app.state.lossless.db.write() as conn:
+        conn.execute("UPDATE tracks SET status = 'error' WHERE id = ?", (ids["copy.flac"],))
+    assert len(client.get("/api/library/health").json()["duplicates"]) == 2
 
 
 def test_pagination_covers_every_track_exactly_once(scanned, client):
@@ -796,6 +830,25 @@ def test_tag_edit_preserves_symlinks(client, music):
     assert FLAC(link)["title"] == ["Alpha"]
 
 
+def test_embedded_word_timing_and_joined_lines(scanned, client, music):
+    path = music / "rock" / "a.flac"
+    raw = "\ufeff[00:02.500]<00:02.50>First <00:02.90>line<00:03.00>[00:04.10]Second\\n[00:06.25] [00:09.25]Repeat"
+    audio = FLAC(path)
+    audio["LYRICS"] = "Plain alternative"
+    audio["SYNCEDLYRICS"] = raw
+    audio.save()
+    response = client.get(f"/api/tracks/{scanned['a.flac']['id']}/lyrics")
+    assert response.status_code == 200
+    lyrics = response.json()["lyrics"]
+    assert lyrics["text"] == raw and lyrics["kind"] == "synced"
+    assert lyrics["lines"] == [
+        {"time_s": 2.5, "text": "First line"},
+        {"time_s": 4.1, "text": "Second"},
+        {"time_s": 6.25, "text": "Repeat"},
+        {"time_s": 9.25, "text": "Repeat"},
+    ]
+
+
 def test_missing_lyrics_file_returns_404(scanned, client, music):
     (music / "rock" / "a.flac").unlink()
     assert client.put(f"/api/tracks/{scanned['a.flac']['id']}/lyrics", json={"text": "line"}).status_code == 404
@@ -1019,6 +1072,21 @@ def test_artwork_undo_only_removes_app_edits(client, music, monkeypatch):
     assert FLAC(first).pictures[0].data == PNG
     assert not FLAC(music / "rock" / "b.flac").pictures
     assert client.post(url, json={"sha256": cover.sha256}).json()["removed"] == 0
+
+
+def test_library_cover_preview_preserves_original_and_uses_separate_etag(scanned, client):
+    album_id = scanned["a.flac"]["album_id"]
+    image = BytesIO()
+    Image.new("RGB", (1200, 1000), "red").save(image, "JPEG")
+    client.app.state.lossless.library.set_album_cover(album_id, Cover(image.getvalue(), "image/jpeg"))
+    url = f"/api/albums/{album_id}/cover"
+    original = client.get(url)
+    assert original.content == image.getvalue()
+    preview = client.get(url + "?thumbnail=true", headers={"If-None-Match": original.headers["etag"]})
+    assert preview.status_code == 200
+    assert Image.open(BytesIO(preview.content)).size == (480, 400)
+    assert len(preview.content) < len(original.content)
+    assert client.get(url + "?thumbnail=true", headers={"If-None-Match": preview.headers["etag"]}).status_code == 304
 
 
 def test_cover_art_is_extracted_and_served_safely(scanned, client):
@@ -1249,3 +1317,72 @@ def test_scanner_accepts_every_aiff_extension():
     for name in ("a.aiff", "b.aif", "c.aifc", "D.AIFF"):
         assert is_audio_name(name), name
     assert not is_audio_name("._a.aiff")  # AppleDouble forks stay ignored
+
+
+def test_waveform_tracks_peaks_and_refreshes_after_replacement(scanned, client, music):
+    path = music / "jazz/c.wav"
+    url = f"/api/tracks/{scanned['c.wav']['id']}/waveform"
+    wave = np.zeros((513, 2))
+    wave[1, 0], wave[-1, 1] = -0.5, 0.99
+    sf.write(path, wave, RATE)
+    response = client.get(url)
+    assert response.status_code == 200
+    peaks = response.json()
+    assert len(peaks) == 256 and peaks == [128] + [0] * 254 + [252]
+    sf.write(path, np.zeros(4), RATE)
+    assert client.get(url).json() == [0] * 4
+    path.unlink()
+    assert client.get(url).status_code == 404
+    assert client.get("/api/tracks/999999/waveform").status_code == 404
+    assert len(client.get(f"/api/tracks/{scanned['a.flac']['id']}/waveform").json()) == 256
+
+
+def test_lyrics_preview_save_restore_and_conflict(scanned, client, music):
+    path = music / "rock/a.flac"
+    original = pcm(path)
+    url = f"/api/tracks/{scanned['a.flac']['id']}/lyrics"
+    text = "[offset:-250]\n[00:01.100]One\n[00:02.000]Two"
+    preview = client.post("/api/lyrics/preview", json={"text": text}).json()
+    assert [line["time_s"] for line in preview["lines"]] == [1.35, 2.25]
+    assert client.get(url).json()["lyrics"] is None
+    assert client.put(url, json={"text": text, "expected": ""}).json()["lyrics"] == preview
+    assert client.put(url, json={"text": "stale", "expected": ""}).status_code == 409
+    assert client.put(url, json={"text": "edited", "expected": text}).status_code == 200
+    assert client.put(url, json={"text": text, "expected": "edited"}).json()["lyrics"] == preview
+    assert client.post("/api/lyrics/preview", json={"text": "  "}).status_code == 422
+    np.testing.assert_array_equal(pcm(path), original)
+
+
+def test_metadata_recovery_is_read_only_and_limits_online_payload(scanned, client, music, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+    from backend.api import recovery
+
+    track_id = scanned["a.flac"]["id"]
+    url = f"/api/tracks/{track_id}/metadata/lookup"
+    before = (music / "rock/a.flac").read_bytes()
+    requests = []
+
+    def fetch(url, headers, timeout):
+        requests.append(parse_qs(urlsplit(url).query))
+        if "acoustid.org" in url:
+            recording = {"title": "Audio match", "artists": [{"name": "Band"}], "releasegroups": [{"title": "First"}]}
+            return 200, {}, json.dumps({"results": [{"recordings": [recording]}]}).encode()
+        return 200, {}, b'{"results":[{"trackName":"Song","artistName":"Name","releaseDate":"2020-01-02T10:00Z"}]}'
+
+    monkeypatch.setattr(recovery, "urllib_transport", fetch)
+    monkeypatch.setattr(recovery, "_next_lookup", 0)
+    monkeypatch.setenv("LOSSLESS_ACOUSTID_KEY", "test-key")
+    assert client.post(url, json={"source": "acoustid"}).status_code == 422
+    with client.app.state.lossless.db.write() as conn:
+        conn.execute("UPDATE tracks SET chromaprint = 'same' WHERE id IN (?,?)", (track_id, scanned["b.flac"]["id"]))
+    matches = client.post(url, json={"source": "library"}).json()
+    assert [match["title"] for match in matches] == ["Bravo"]
+    assert not requests
+    assert client.post(url, json={"source": "acoustid"}).json() == [
+        {"title": "Audio match", "artist": "Band", "album": "First"}]
+    assert requests[0]["fingerprint"] == ["same"]
+    assert set(requests[0]) == {"client", "duration", "fingerprint", "meta"}
+    monkeypatch.setattr(recovery, "_next_lookup", 0)
+    match = client.post(url, json={"source": "itunes", "term": "Song Name"}).json()[0]
+    assert match["date"] == "2020-01-02" and requests[1]["term"] == ["Song Name"]
+    assert (music / "rock/a.flac").read_bytes() == before

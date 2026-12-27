@@ -2,6 +2,7 @@ import {
   AudioWaveform,
   ChevronUp,
   GitCompareArrows,
+  ListMusic,
   Pause,
   Play,
   Repeat,
@@ -14,6 +15,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { api } from "../api/client";
 import { useEngine, usePlayhead } from "../audio/hooks";
 import { formatRemaining, formatSignedDb, formatSpec, formatTime } from "../lib/format";
 import { trackArtist, trackTitle } from "../lib/quality";
@@ -22,22 +24,21 @@ import { toast } from "../state/toasts";
 import { useUi } from "../state/ui";
 import { QualityBadge } from "./Badges";
 import { Cover } from "./Cover";
+import { HeartButton } from "./TrackActions";
 import { Slider } from "./Slider";
 
-export function IconButton({
+function IconButton({
   label,
   onClick,
   active,
   disabled,
   children,
-  className = "",
 }: {
   label: string;
   onClick: () => void;
   active?: boolean;
   disabled?: boolean;
   children: ReactNode;
-  className?: string;
 }) {
   return (
     <button
@@ -49,16 +50,30 @@ export function IconButton({
       onClick={onClick}
       className={`grid size-8 place-items-center rounded-full transition enabled:active:scale-90 disabled:opacity-35 ${
         active ? "bg-white/[0.12] text-white" : "text-white/70 enabled:hover:bg-white/[0.06] enabled:hover:text-white"
-      } ${className}`}
+      }`}
     >
       {children}
     </button>
   );
 }
 
-export function Progress({ duration, disabled }: { duration: number; disabled: boolean }) {
+function Progress({ trackId, duration, disabled }: { trackId: number | null; duration: number; disabled: boolean }) {
   const playhead = usePlayhead();
   const seek = usePlayer((s) => s.seek);
+  const [peaks, setPeaks] = useState<number[]>();
+  useEffect(() => {
+    if (trackId === null) return;
+    const ctl = new AbortController();
+    // Avoid starting a decode for each song skipped in rapid succession.
+    const timer = setTimeout(() => {
+      api.waveform(trackId, ctl.signal).then((values) => {
+        if (!ctl.signal.aborted) setPeaks(values);
+      }).catch((err) => {
+        if (!ctl.signal.aborted) console.warn("Waveform unavailable", err);
+      });
+    }, 200);
+    return () => { clearTimeout(timer); ctl.abort(); };
+  }, [trackId]);
   const [scrub, setScrub] = useState<number | null>(null);
   const elapsed = scrub ?? playhead;
   return (
@@ -67,6 +82,7 @@ export function Progress({ duration, disabled }: { duration: number; disabled: b
       <Slider
         className="flex-1"
         label="Playback position"
+        peaks={peaks}
         value={disabled ? 0 : elapsed}
         max={duration > 0 ? duration : 1}
         step={undefined}
@@ -162,9 +178,10 @@ function DeckToggle() {
   );
 }
 
-export function Transport() {
+export function PlaybackControls() {
   const engine = useEngine();
-  const nowPlaying = usePlayer((s) => s.nowPlaying);
+  const comparing = engine.mode === "compare";
+  const idle = usePlayer((s) => !s.nowPlaying);
   const shuffle = usePlayer((s) => s.shuffle);
   const repeat = usePlayer((s) => s.repeat);
   const togglePlay = usePlayer((s) => s.togglePlay);
@@ -172,6 +189,47 @@ export function Transport() {
   const prev = usePlayer((s) => s.prev);
   const toggleShuffle = usePlayer((s) => s.toggleShuffle);
   const cycleRepeat = usePlayer((s) => s.cycleRepeat);
+
+  return (
+    <div className="flex min-w-0 flex-col items-center gap-1">
+      <div className="flex items-center gap-1">
+        <IconButton label="Shuffle" active={shuffle} onClick={toggleShuffle} disabled={comparing}>
+          <Shuffle size={15} />
+        </IconButton>
+        <IconButton label="Previous" onClick={prev} disabled={idle || comparing}>
+          <SkipBack size={17} fill="currentColor" />
+        </IconButton>
+        <button
+          type="button"
+          aria-label={engine.playing ? "Pause" : "Play"}
+          disabled={idle}
+          onClick={togglePlay}
+          className="mx-1.5 grid size-9 place-items-center rounded-full bg-white text-black transition enabled:hover:scale-105 enabled:active:scale-95 disabled:opacity-30"
+        >
+          {engine.playing ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" className="ml-0.5" />}
+        </button>
+        <IconButton label="Next" onClick={next} disabled={idle || comparing}>
+          <SkipForward size={17} fill="currentColor" />
+        </IconButton>
+        <IconButton
+          label={repeat === "off" ? "Repeat off" : repeat === "all" ? "Repeat all" : "Repeat one"}
+          active={repeat !== "off"}
+          onClick={cycleRepeat}
+          disabled={comparing}
+        >
+          {repeat === "one" ? <Repeat1 size={15} /> : <Repeat size={15} />}
+        </IconButton>
+      </div>
+      <div className="w-full max-w-[520px]">
+        <Progress key={engine.trackId} trackId={engine.trackId} duration={engine.duration} disabled={idle} />
+      </div>
+    </div>
+  );
+}
+
+export function Transport() {
+  const engine = useEngine();
+  const nowPlaying = usePlayer((s) => s.nowPlaying);
   const decks = usePlayer((s) => s.decks);
   const inspectId = useUi((s) => s.inspectId);
   const setNowPlayingOpen = useUi((s) => s.setNowPlayingOpen);
@@ -223,45 +281,13 @@ export function Transport() {
           <div className="truncate text-[13.5px] leading-[18px] font-semibold text-white">{nowPlaying ? trackTitle(nowPlaying) : "Not Playing"}</div>
           <div className="truncate text-[12.5px] leading-[18px] text-white/55">{nowPlaying ? trackArtist(nowPlaying) : "Choose a track to start"}</div>
         </button>
+        {nowPlaying && <HeartButton kind="songs" value={nowPlaying.file_path} label={trackTitle(nowPlaying)} />}
         {nowPlaying && nowPlaying.status === "ok" && (
           <QualityBadge track={nowPlaying} compact onClick={() => inspect(nowPlaying.id)} className="ml-1 hidden xl:inline-flex" />
         )}
       </div>
 
-      {/* Controls and progress */}
-      <div className="flex min-w-0 flex-col items-center gap-1">
-        <div className="flex items-center gap-1">
-          <IconButton label="Shuffle" active={shuffle} onClick={toggleShuffle} disabled={comparing}>
-            <Shuffle size={15} />
-          </IconButton>
-          <IconButton label="Previous" onClick={prev} disabled={idle || comparing}>
-            <SkipBack size={17} fill="currentColor" />
-          </IconButton>
-          <button
-            type="button"
-            aria-label={engine.playing ? "Pause" : "Play"}
-            disabled={idle}
-            onClick={togglePlay}
-            className="mx-1.5 grid size-9 place-items-center rounded-full bg-white text-black transition enabled:hover:scale-105 enabled:active:scale-95 disabled:opacity-30"
-          >
-            {engine.playing ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" className="ml-0.5" />}
-          </button>
-          <IconButton label="Next" onClick={next} disabled={idle || comparing}>
-            <SkipForward size={17} fill="currentColor" />
-          </IconButton>
-          <IconButton
-            label={repeat === "off" ? "Repeat off" : repeat === "all" ? "Repeat all" : "Repeat one"}
-            active={repeat !== "off"}
-            onClick={cycleRepeat}
-            disabled={comparing}
-          >
-            {repeat === "one" ? <Repeat1 size={15} /> : <Repeat size={15} />}
-          </IconButton>
-        </div>
-        <div className="w-full max-w-[520px]">
-          <Progress duration={engine.duration} disabled={idle} />
-        </div>
-      </div>
+      <PlaybackControls />
 
       {/* Tools */}
       <div className="flex min-w-0 items-center justify-end gap-1.5">
@@ -289,6 +315,9 @@ export function Transport() {
             </span>
           )}
         </div>
+        <IconButton label="Open Up Next" onClick={() => setNowPlayingOpen(true, "queue")} disabled={idle || comparing}>
+          <ListMusic size={17} />
+        </IconButton>
         <IconButton label="Open Now Playing" onClick={() => setNowPlayingOpen(true)} disabled={idle}>
           <ChevronUp size={18} />
         </IconButton>

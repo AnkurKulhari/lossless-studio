@@ -9,11 +9,12 @@ import type { LibTrack } from "../state/library";
 import { usePlayer } from "../state/player";
 import { useUi } from "../state/ui";
 import { DrPill, QualityBadge, SpecPill } from "./Badges";
+import { HeartButton, TrackActions } from "./TrackActions";
 import { Cover } from "./Cover";
 
 const ROW_HEIGHT = 58;
 // Fixed widths after the album column, so every row's columns line up (each row is its own grid).
-const COLS = "grid-cols-[40px_minmax(200px,3fr)_minmax(120px,2fr)_104px_44px_160px_48px_84px]";
+const COLS = "grid-cols-[40px_minmax(200px,3fr)_minmax(120px,2fr)_104px_44px_160px_48px_134px]";
 
 const ROW = `absolute top-0 left-0 grid w-full items-center gap-x-3 rounded-xl px-2 ${COLS}`;
 
@@ -133,36 +134,40 @@ const TrackRow = memo(function TrackRow({ track, index, start, selected, current
 
       <div
         role="gridcell"
-        className="flex items-center justify-end gap-0.5 opacity-0 transition group-hover:opacity-100 focus-within:opacity-100"
+        className="flex items-center justify-end gap-0.5"
       >
-        {(["A", "B"] as const).map((d) => (
+        <HeartButton kind="songs" value={track.file_path} label={trackTitle(track)} />
+        <div className="flex gap-0.5 opacity-0 transition group-hover:opacity-100 focus-within:opacity-100">
+          {(["A", "B"] as const).map((d) => (
+            <button
+              key={d}
+              type="button"
+              title={`Set as Deck ${d} for A/B comparison`}
+              aria-label={`Set ${trackTitle(track)} as Deck ${d}`}
+              onClick={(e) => (e.stopPropagation(), setDeck(d, track))}
+              className="grid size-6 place-items-center rounded-md text-[11px] font-bold text-white/60 transition hover:bg-white/15 hover:text-white"
+            >
+              {d}
+            </button>
+          ))}
           <button
-            key={d}
             type="button"
-            title={`Set as Deck ${d} for A/B comparison`}
-            aria-label={`Set ${trackTitle(track)} as Deck ${d}`}
-            onClick={(e) => (e.stopPropagation(), setDeck(d, track))}
-            className="grid size-6 place-items-center rounded-md text-[11px] font-bold text-white/60 transition hover:bg-white/15 hover:text-white"
+            title="Inspect"
+            aria-label={`Inspect ${trackTitle(track)}`}
+            disabled={!analyzed}
+            onClick={(e) => (e.stopPropagation(), inspect(track.id))}
+            className="grid size-6 place-items-center rounded-md text-white/60 transition enabled:hover:bg-white/15 enabled:hover:text-white disabled:opacity-30"
           >
-            {d}
+            <Activity size={14} />
           </button>
-        ))}
-        <button
-          type="button"
-          title="Inspect"
-          aria-label={`Inspect ${trackTitle(track)}`}
-          disabled={!analyzed}
-          onClick={(e) => (e.stopPropagation(), inspect(track.id))}
-          className="grid size-6 place-items-center rounded-md text-white/60 transition enabled:hover:bg-white/15 enabled:hover:text-white disabled:opacity-30"
-        >
-          <Activity size={14} />
-        </button>
+        </div>
+        <TrackActions tracks={[track]} label={trackTitle(track)} />
       </div>
     </div>
   );
 });
 
-export function TrackList({ tracks, loading = false }: { tracks: LibTrack[]; loading?: boolean }) {
+export const TrackList = memo(function TrackList({ tracks, loading = false }: { tracks: LibTrack[]; loading?: boolean }) {
   const scroller = useRef<HTMLDivElement>(null);
   const anchor = useRef<number | null>(null);
   const selection = useUi((s) => s.selection);
@@ -176,8 +181,8 @@ export function TrackList({ tracks, loading = false }: { tracks: LibTrack[]; loa
     count: loading ? 32 : tracks.length,
     getScrollElement: () => scroller.current,
     estimateSize: () => ROW_HEIGHT,
-    overscan: 12,
-    getItemKey: (i) => tracks[i]?.id ?? i,
+    overscan: loading ? 0 : 5,
+    getItemKey: useCallback((i: number) => tracks[i]?.id ?? i, [tracks]),
   });
 
   const onRowClick = useCallback(
@@ -198,7 +203,7 @@ export function TrackList({ tracks, loading = false }: { tracks: LibTrack[]; loa
   const onPlay = useCallback((index: number) => playTracks(tracks, index), [tracks, playTracks]);
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (tracks.length === 0) return;
+    if (tracks.length === 0 || e.target !== e.currentTarget) return;
     const cursor = anchor.current ?? -1;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a") {
       e.preventDefault();
@@ -283,4 +288,4 @@ export function TrackList({ tracks, loading = false }: { tracks: LibTrack[]; loa
       </div>
     </div>
   );
-}
+});

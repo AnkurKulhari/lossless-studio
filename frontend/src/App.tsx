@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect } from "react";
+import { useEffect } from "react";
+import { connectMedia } from "./audio/media";
 import { engine } from "./audio/engine";
 import { ABPanel } from "./components/ABPanel";
 import { BatchEditModal } from "./components/BatchEditModal";
@@ -6,22 +7,27 @@ import { InspectorDrawer } from "./components/InspectorDrawer";
 import { Library } from "./components/Library";
 import { NowPlaying } from "./components/NowPlaying";
 import { Rail } from "./components/Rail";
+import { Settings } from "./components/Settings";
 import { Toasts } from "./components/Toasts";
 import { Transport } from "./components/Transport";
+import { connectHistory } from "./state/history";
 import { useLibrary } from "./state/library";
 import { usePlayer } from "./state/player";
+import { connectSession } from "./state/session";
 import { useUi } from "./state/ui";
 
 /** Reload the library whenever the server-side query (section, facets, sort) changes. */
 function useLibraryQuery() {
-  const section = useUi((s) => s.section);
-  const facets = useUi((s) => s.facets);
-  const sort = useUi((s) => s.sort);
-  const reload = useLibrary((s) => s.reload);
-  // Clear the previous section before the new tab paints.
-  useLayoutEffect(() => {
+  useEffect(() => {
+    const { reload } = useLibrary.getState();
     void reload();
-  }, [section, facets, sort, reload]);
+    // Update data in the same event as navigation, before React mounts the new layout.
+    return useUi.subscribe((next, prev) => {
+      if (next.section !== prev.section || next.facets !== prev.facets || next.sort !== prev.sort) {
+        void reload({ navigate: true });
+      }
+    });
+  }, []);
 }
 
 const inTextField = (el: EventTarget | null): boolean =>
@@ -34,6 +40,11 @@ const handlesSpace = (el: EventTarget | null): boolean =>
 function useShortcuts() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+        e.preventDefault();
+        useUi.getState().setSettingsOpen(true);
+        return;
+      }
       if (e.metaKey || e.ctrlKey || e.altKey || inTextField(e.target)) return;
       const player = usePlayer.getState();
       if (e.code === "Space" && !handlesSpace(e.target)) {
@@ -51,6 +62,11 @@ function useShortcuts() {
 
 export default function App() {
   useLibraryQuery();
+  const settingsOpen = useUi((s) => s.settingsOpen);
+  useEffect(engine.connect, []);
+  useEffect(connectSession, []);
+  useEffect(connectHistory, []);
+  useEffect(connectMedia, []);
   useShortcuts();
   return (
     <div className="app-backdrop flex h-full text-white">
@@ -66,6 +82,7 @@ export default function App() {
       </main>
       <BatchEditModal />
       <NowPlaying />
+      {settingsOpen && <Settings />}
     </div>
   );
 }

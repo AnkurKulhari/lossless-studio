@@ -232,7 +232,7 @@ function SpectrogramPanel({ spec, error, cutoffHz }: { spec: Spectrogram | null;
 export function InspectorDrawer() {
   const id = useUi((s) => s.inspectId);
   const inspect = useUi((s) => s.inspect);
-  const items = useLibrary((s) => s.items);
+  const items = useLibrary((s) => s.catalog ?? s.items);
   const nowPlaying = usePlayer((s) => s.nowPlaying);
   const decks = usePlayer((s) => s.decks);
   const playTracks = usePlayer((s) => s.playTracks);

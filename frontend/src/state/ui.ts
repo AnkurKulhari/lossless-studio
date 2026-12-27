@@ -8,6 +8,8 @@ import {
   type SortOrder,
 } from "../lib/query";
 
+export type Collection = "Favorites" | "Playlists" | "Artists" | "History" | "Library Health";
+export type Panel = "filters" | "scan" | Collection;
 export type View = "albums" | "list";
 
 export interface AlbumFilter {
@@ -16,6 +18,11 @@ export interface AlbumFilter {
 }
 
 interface UiStore {
+  panel: Panel | null;
+  artist: string | null;
+  setPanel: (panel: Panel | null, artist?: string) => void;
+  settingsOpen: boolean;
+  setSettingsOpen: (open: boolean) => void;
   section: Section;
   facets: Facets;
   sort: { key: SortKey; order: SortOrder };
@@ -29,7 +36,8 @@ interface UiStore {
   batchOpen: boolean;
   /** Full-window Now Playing view. */
   nowPlayingOpen: boolean;
-  setNowPlayingOpen: (open: boolean) => void;
+  nowPlayingTab: "lyrics" | "queue";
+  setNowPlayingOpen: (open: boolean, tab?: "lyrics" | "queue") => void;
 
   setSection: (s: Section) => void;
   setFacets: (patch: Partial<Facets>) => void;
@@ -48,6 +56,11 @@ interface UiStore {
 const initial = SECTION_DEFAULTS.albums;
 
 export const useUi = create<UiStore>((set) => ({
+  panel: null,
+  artist: null,
+  setPanel: (panel, artist) => set({ panel, artist: artist ?? null }),
+  settingsOpen: false,
+  setSettingsOpen: (settingsOpen) => set({ settingsOpen, panel: null, artist: null }),
   section: "albums",
   facets: EMPTY_FACETS,
   sort: initial.sort,
@@ -59,16 +72,17 @@ export const useUi = create<UiStore>((set) => ({
   abPanelOpen: false,
   batchOpen: false,
   nowPlayingOpen: false,
-  setNowPlayingOpen: (nowPlayingOpen) => set({ nowPlayingOpen }),
+  nowPlayingTab: "lyrics",
+  setNowPlayingOpen: (nowPlayingOpen, nowPlayingTab = "lyrics") => set({ nowPlayingOpen, nowPlayingTab }),
 
   setSection: (section) =>
-    set({
+    set((s) => ({
       section,
       sort: SECTION_DEFAULTS[section].sort,
       view: SECTION_DEFAULTS[section].view,
       albumFilter: null,
-      selection: new Set(),
-    }),
+      selection: s.selection.size ? new Set<number>() : s.selection,
+    })),
   setFacets: (patch) => set((s) => ({ facets: { ...s.facets, ...patch }, selection: new Set() })),
   resetFacets: () => set({ facets: EMPTY_FACETS, selection: new Set() }),
   setSort: (sort) => set({ sort, selection: new Set() }),

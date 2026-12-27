@@ -68,6 +68,14 @@ export function groupAlbums(tracks: LibTrack[]): Album[] {
   return albums;
 }
 
-export function useAlbums(tracks: LibTrack[]): Album[] {
-  return useMemo(() => groupAlbums(tracks), [tracks]);
+// A tab keeps its track array until the next scan or edit. Reuse its sorted
+// albums and card identities too, without retaining discarded search results.
+const albumsByTracks = new WeakMap<LibTrack[], Album[]>();
+
+export function albumsFor(tracks: LibTrack[]): Album[] {
+  const cached = albumsByTracks.get(tracks);
+  if (cached) return cached;
+  const albums = groupAlbums(tracks);
+  albumsByTracks.set(tracks, albums);
+  return albums;
 }

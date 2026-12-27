@@ -374,6 +374,65 @@ class Library:
 
     # -- reports -------------------------------------------------------------
 
+    def library_health(self) -> dict[str, Any]:
+        """Group stored evidence on demand, without opening files or loading cover blobs."""
+        with self.db.read() as conn:
+            missing = [row[0] for row in conn.execute(
+                "SELECT t.id FROM tracks t LEFT JOIN albums a ON t.album_id = a.id "
+                "WHERE a.cover_sha256 IS NULL ORDER BY t.id"
+            )]
+            rows = conn.execute(
+                "SELECT t.id, t.chromaprint, t.duration_sec, t.sample_rate, t.channels, t.bit_depth, "
+                "r.frames, r.md5_computed_hex, r.integrated_lufs, r.sample_peak_dbfs, r.true_peak_dbtp "
+                "FROM tracks t JOIN analysis_reports r ON r.track_id = t.id "
+                "WHERE t.status = 'ok' ORDER BY t.duration_sec, t.id"
+            ).fetchall()
+
+        pcm: dict[tuple, list[int]] = {}
+        acoustic: dict[tuple[str, float], list[int]] = {}
+        first_duration: dict[str, float] = {}
+        measurements: dict[tuple, list[int]] = {}
+        unverified: set[int] = set()
+        for row in rows:
+            track_id = row["id"]
+            shape = (row["sample_rate"], row["channels"], row["frames"])
+            if digest := row["md5_computed_hex"]:
+                pcm.setdefault((*shape, row["bit_depth"], digest), []).append(track_id)
+            fingerprint, duration = row["chromaprint"], row["duration_sec"]
+            if fingerprint and duration:
+                # fpcalc can fingerprint only the beginning of a longer recording.
+                if fingerprint not in first_duration or duration - first_duration[fingerprint] > 2:
+                    first_duration[fingerprint] = duration
+                acoustic.setdefault((fingerprint, first_duration[fingerprint]), []).append(track_id)
+            if row["integrated_lufs"] is not None and row["sample_peak_dbfs"] is not None:
+                key = (*shape, row["integrated_lufs"], row["sample_peak_dbfs"], row["true_peak_dbtp"])
+                measurements.setdefault(key, []).append(track_id)
+                if not digest and not fingerprint:
+                    unverified.add(track_id)
+
+        # Prefer the strongest evidence when the same group matches several ways.
+        matches: dict[tuple[int, ...], str] = {}
+        for kind, groups in (
+            ("pcm", pcm.values()),
+            ("chromaprint", acoustic.values()),
+            ("analysis", (group for group in measurements.values() if not unverified.isdisjoint(group))),
+        ):
+            for ids in groups:
+                if len(ids) > 1:
+                    matches.setdefault(tuple(ids), kind)
+        return {
+            "missing_artwork": missing,
+            "duplicates": [{"match": kind, "track_ids": ids} for ids, kind in matches.items()],
+        }
+
+    def matching_tags(self, track_id: int) -> list[dict]:
+        """Only suggest tags from matching audio, never from similar loudness."""
+        ids = {other for group in self.library_health()["duplicates"]
+               if group["match"] != "analysis" and track_id in group["track_ids"]
+               for other in group["track_ids"] if other != track_id}
+        return [{key: row[key] for key in _TAG_COLUMNS} for row in self.get_tracks(sorted(ids)[:20]).values()
+                if row["title"] or row["artist"] or row["album"]]
+
     def get_report(self, track_id: int) -> dict[str, Any] | None:
         """The stored ``AnalysisReport.to_dict()`` shape without the spectrogram."""
         columns = ", ".join(c for c in REPORT_COLUMNS if c not in _SPEC_BLOBS)

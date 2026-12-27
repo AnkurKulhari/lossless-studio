@@ -1,10 +1,10 @@
 import { AlertTriangle, CheckCircle2, Loader2, Trash2, X, XCircle } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type FormEvent, type Ref } from "react";
 import { api } from "../api/client";
-import type { BatchTagsResponse, TagField, Track } from "../api/types";
+import type { BatchTagsResponse, TagField, TagUpdate, Track } from "../api/types";
 import { formatCount } from "../lib/format";
 import { isCaf, trackTitle } from "../lib/quality";
-import { buildUpdate, initialForm, isReadOnlyError, TAG_FIELDS, type FieldSpec, type FormState } from "../lib/tags";
+import { buildUpdate, initialForm, isReadOnlyError, TAG_FIELDS, validateField, type FieldSpec, type FormState } from "../lib/tags";
 import { useLibrary } from "../state/library";
 import { toast } from "../state/toasts";
 import { useUi } from "../state/ui";
@@ -32,11 +32,63 @@ const PLACEHOLDER: Partial<Record<TagField, string>> = {
 export function BatchEditModal() {
   const open = useUi((s) => s.batchOpen);
   const selection = useUi((s) => s.selection);
-  const items = useLibrary((s) => s.items);
+  const items = useLibrary((s) => s.catalog ?? s.items);
   if (!open) return null;
   const tracks = items.filter((t) => selection.has(t.id));
   if (tracks.length === 0) return null;
   return <Editor tracks={tracks} />;
+}
+
+function RecoverTags({ track, apply }: { track: Track; apply: (tags: TagUpdate) => void }) {
+  const [term, setTerm] = useState([track.artist, track.title || trackTitle(track).replace(/\.[^.]+$/, "")].filter(Boolean).join(" "));
+  const [matches, setMatches] = useState<TagUpdate[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const lookup = async (source: "library" | "acoustid" | "itunes") => {
+    setBusy(true);
+    setMatches([]);
+    setMessage("");
+    try {
+      const results = await api.lookupMetadata(track.id, source, source === "itunes" ? term.trim() : undefined);
+      setMatches(results);
+      if (!results.length) setMessage("No matches. Try another source.");
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const button = "rounded-lg bg-white/10 px-3 py-2 hover:bg-white/15 disabled:opacity-50";
+  return (
+    <details className="rounded-xl bg-white/5 px-3 py-2 text-xs">
+      <summary className="cursor-pointer font-medium">Recover missing tags</summary>
+      <fieldset disabled={busy} className="mt-3 grid gap-2">
+        <div className="flex gap-2">
+          <button type="button" className={button} onClick={() => lookup("library")}>Match library audio</button>
+          <button type="button" className={button} onClick={() => lookup("acoustid")}>Identify with AcoustID</button>
+        </div>
+        <p className="text-white/60">AcoustID receives the fingerprint and duration. iTunes receives the search text below.</p>
+        <div className="flex gap-2">
+          <input aria-label="Title or artist" value={term} maxLength={300} onChange={(e) => setTerm(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") { e.preventDefault(); if (term.trim()) void lookup("itunes"); }
+            }} className="min-w-0 flex-1 rounded-lg bg-black/25 px-2" />
+          <button type="button" disabled={!term.trim()} className={button} onClick={() => lookup("itunes")}>Search iTunes</button>
+        </div>
+      </fieldset>
+      {(busy || message) && <p role="status" className="mt-2 text-white/70">{busy ? "Searching…" : message}</p>}
+      {matches.length > 0 && <div className="mt-2 max-h-40 overflow-auto">
+        <p className="mb-1 text-white/60">Choose a match to fill blank fields. Review before saving.</p>
+        {matches.map((match, i) => (
+          <button key={i} type="button" onClick={() => apply(match)}
+            className="block w-full rounded-lg p-2 text-left hover:bg-white/10">
+            <span className="block truncate font-medium">{[match.title, match.artist].filter(Boolean).join(" · ")}</span>
+            <span className="block truncate text-white/60">{[match.album, match.date, match.genre].filter(Boolean).join(" · ")}</span>
+          </button>
+        ))}
+      </div>}
+    </details>
+  );
 }
 
 function Editor({ tracks }: { tracks: Track[] }) {
@@ -49,6 +101,7 @@ function Editor({ tracks }: { tracks: Track[] }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const [form, setForm] = useState<FormState>(initial);
+  const suggested = useRef(new Set<TagField>());
   const [errors, setErrors] = useState<Partial<Record<TagField, string>>>({});
   const [saving, setSaving] = useState(false);
   const [requestError, setRequestError] = useState<string | null>(null);
@@ -70,8 +123,29 @@ function Editor({ tracks }: { tracks: Track[] }) {
   }, [saving, setBatchOpen]);
 
   const setField = (key: TagField, patch: Partial<FormState[TagField]>) => {
+    suggested.current.delete(key);
     setForm((f) => ({ ...f, [key]: { ...f[key], ...patch } }));
     setErrors((e) => ({ ...e, [key]: undefined }));
+  };
+
+  const fillMissing = (tags: TagUpdate) => {
+    const next = { ...form };
+    // Switching matches replaces only untouched suggestions from the last match.
+    for (const key of suggested.current) next[key] = initial[key];
+    const filled = new Set<TagField>();
+    for (const spec of TAG_FIELDS) {
+      const field = next[spec.key];
+      const value = tags[spec.key];
+      if (field.mode !== "keep" || field.value.trim() || value == null) continue;
+      const valid = validateField(spec, String(value));
+      if ("value" in valid) {
+        next[spec.key] = { mode: "set", value: String(valid.value) };
+        filled.add(spec.key);
+      }
+    }
+    if (!filled.size) return toast.info("No new tags for the remaining blank fields.");
+    suggested.current = filled;
+    setForm(next);
   };
 
   const submit = async (e: FormEvent) => {
@@ -180,6 +254,9 @@ function Editor({ tracks }: { tracks: Track[] }) {
                 </div>
               )}
 
+              {tracks.length === 1 && !allReadOnly && !saving && (
+                <RecoverTags track={tracks[0]!} apply={fillMissing} />
+              )}
               {LAYOUT.map((row, r) => (
                 <div key={r} className={`grid gap-3 ${row.length === 2 ? "grid-cols-2" : "grid-cols-1"}`}>
                   {row.map((key) => {

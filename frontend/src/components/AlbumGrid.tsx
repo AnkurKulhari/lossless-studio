@@ -5,6 +5,7 @@ import { useEngine } from "../audio/hooks";
 import { usePlayer } from "../state/player";
 import { useUi } from "../state/ui";
 import type { Album } from "../state/visible";
+import { HeartButton, TrackActions } from "./TrackActions";
 import { Cover } from "./Cover";
 
 const MIN_CARD = 172;
@@ -47,6 +48,10 @@ const AlbumCard = memo(function AlbumCard({ album, size }: { album: Album; size:
         >
           <Cover albumId={album.id} className="w-full" iconSize={40} rounded="rounded-[18px]" />
         </button>
+        <div className="absolute inset-x-2 top-2 flex justify-between">
+          <TrackActions tracks={album.tracks} label={album.title} overlay />
+          <HeartButton kind="albums" value={String(album.id)} label={album.title} overlay />
+        </div>
         <button
           type="button"
           aria-label={isCurrent && playing ? `Pause ${album.title}` : `Play ${album.title}`}
@@ -71,7 +76,7 @@ const AlbumCard = memo(function AlbumCard({ album, size }: { album: Album; size:
   );
 });
 
-export function AlbumGrid({ albums, loading = false }: { albums: Album[]; loading?: boolean }) {
+export const AlbumGrid = memo(function AlbumGrid({ albums, loading = false }: { albums: Album[]; loading?: boolean }) {
   const scroller = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
 
@@ -92,7 +97,7 @@ export function AlbumGrid({ albums, loading = false }: { albums: Album[]; loadin
     count: rowCount,
     getScrollElement: () => scroller.current,
     estimateSize: () => rowHeight,
-    overscan: 3,
+    overscan: loading ? 0 : 1,
   });
   // Row height changes with the window width.
   useLayoutEffect(() => virtualizer.measure(), [rowHeight, virtualizer]);
@@ -125,4 +130,4 @@ export function AlbumGrid({ albums, loading = false }: { albums: Album[]; loadin
       </div>
     </div>
   );
-}
+});

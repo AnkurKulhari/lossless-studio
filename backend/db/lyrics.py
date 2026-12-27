@@ -1,6 +1,6 @@
 """Lyrics: LRC parsing and reading/writing lyrics embedded in audio tags.
 
-FLAC uses the Vorbis comments ``LYRICS`` / ``UNSYNCEDLYRICS``, WAV and AIFF an
+FLAC uses Vorbis lyrics comments, WAV and AIFF an
 ID3 ``USLT`` frame, and MP4 the ``©lyr`` atom. Only FLAC, WAV and MP4 are
 written. This module never decodes audio.
 """
@@ -23,7 +23,9 @@ from backend.dsp import Container, sniff_container
 WRITABLE_CONTAINERS = frozenset({Container.FLAC, Container.WAV, Container.MP4})
 MAX_LYRICS_CHARS = 100_000
 
-_TS = re.compile(r"\[(\d+):([0-5]\d)(?:[.:](\d{1,3}))?\]")
+_TIME = r"(\d{1,6}):([0-5]?\d)(?:[.,:](\d{1,6}))?"
+_TS = re.compile(rf"\[{_TIME}\]")
+_WORD_TS = re.compile(rf"<{_TIME}>")
 _META = re.compile(r"^\[([A-Za-z]+):(.*)\]\s*$")
 
 
@@ -66,39 +68,45 @@ def validate_lyrics_text(text: str) -> str:
     return text
 
 
-def _leading_timestamps(line: str) -> tuple[list[float], str] | None:
-    """Timestamps at the start of ``line`` and the remaining text, or ``None``."""
-    times: list[float] = []
-    pos = 0
-    while pos < len(line) and line[pos] == "[":
-        m = _TS.match(line, pos)
-        if not m:
-            break
-        frac = m.group(3) or ""
-        times.append(int(m.group(1)) * 60 + int(m.group(2)) + (int(frac) / 10 ** len(frac) if frac else 0.0))
-        pos = m.end()
-    return (times, line[pos:].strip()) if times else None
+def _seconds(match: re.Match[str]) -> float:
+    minutes, seconds, fraction = match.groups()
+    return int(minutes) * 60 + int(seconds) + float("0." + (fraction or "0"))
 
 
 def parse_lrc(text: str) -> list[LyricLine]:
     offset_s = 0.0
-    entries: list[tuple[float, int, str]] = []
-    for raw in text.splitlines():
-        line = raw.strip()
-        parsed = _leading_timestamps(line)
-        if parsed is None:
-            meta = _META.match(line)
-            if meta and meta.group(1).lower() == "offset":
-                try:
-                    offset_s = int(meta.group(2).strip()) / 1000.0
-                except ValueError:
-                    pass
+    entries: list[tuple[float, str]] = []
+    # Some taggers store literal line escapes or concatenate several cues in one field.
+    for raw in text.replace(r"\r\n", "\n").replace(r"\n", "\n").splitlines():
+        line = raw.strip().lstrip("\ufeff\u200b").lstrip()
+        meta = _META.fullmatch(line)
+        if meta:
+            value = meta.group(2).strip()
+            if meta.group(1).lower() == "offset" and re.fullmatch(r"[+-]?\d{1,9}", value):
+                offset_s = int(value) / 1000
             continue
-        times, body = parsed
-        for t in times:
-            entries.append((t, len(entries), body))
-    entries.sort(key=lambda e: (e[0], e[1]))
-    return [LyricLine(max(0.0, round(t - offset_s, 3)), body) for t, _, body in entries]
+        # Enhanced LRC can start with a word cue instead of a separate line cue.
+        first_word = _WORD_TS.match(line)
+        if first_word:
+            entries.append((_seconds(first_word), _WORD_TS.sub("", line).strip()))
+            continue
+        if not _TS.match(line):
+            continue
+        times: list[float] = []
+        pos = 0
+        for match in _TS.finditer(line):
+            body = line[pos:match.start()].strip()
+            if body:
+                # Adjacent cues repeat the same line. Text between cues starts a new line.
+                body = _WORD_TS.sub("", body).strip()
+                entries.extend((t, body) for t in times)
+                times.clear()
+            times.append(_seconds(match))
+            pos = match.end()
+        body = _WORD_TS.sub("", line[pos:]).strip()
+        entries.extend((t, body) for t in times)
+    entries.sort(key=lambda entry: entry[0])
+    return [LyricLine(max(0.0, round(t - offset_s, 3)), body) for t, body in entries]
 
 
 def parse_lyrics(text: str) -> Lyrics:
@@ -129,9 +137,7 @@ def read_embedded_lyrics(path: Path) -> str | None:
         tags = FLAC(str(path)).tags
         if not tags:
             return None
-        lyr = "\n".join(tags.get("LYRICS", [])) or None
-        uns = "\n".join(tags.get("UNSYNCEDLYRICS", [])) or None
-        return _pick([v for v in (lyr, uns) if v])
+        return _pick(["\n".join(tags.get(key, [])) for key in ("LYRICS", "SYNCEDLYRICS", "UNSYNCEDLYRICS")])
     if container in (Container.WAV, Container.AIFF):
         audio = WAVE(str(path)) if container == Container.WAV else AIFF(str(path))
         if audio.tags is None:
@@ -150,8 +156,9 @@ def write_lyrics_in_place(path: Path, text: str) -> None:
         if audio.tags is None:
             audio.add_tags()
         audio.tags["LYRICS"] = [text]
-        if "UNSYNCEDLYRICS" in audio.tags:
-            del audio.tags["UNSYNCEDLYRICS"]
+        for key in ("SYNCEDLYRICS", "UNSYNCEDLYRICS"):
+            if key in audio.tags:
+                del audio.tags[key]
         audio.save()
     elif container == Container.WAV:
         audio = WAVE(str(path))

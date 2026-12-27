@@ -75,6 +75,13 @@ def is_audio_name(name: str) -> bool:
     return not name.startswith(".") and os.path.splitext(name)[1].lower() in AUDIO_EXTENSIONS
 
 
+def _is_build_output(path: str) -> bool:
+    # A music root can contain a checkout. Skip native build/test artifacts
+    # without excluding user recordings named sample.wav or folders named target.
+    build_dir = os.path.join(os.sep, "frontend", "src-tauri", "target", "")
+    return build_dir in os.path.abspath(path) + os.sep
+
+
 def iter_audio_files(root: str, errors: list[str] | None = None) -> Iterator[tuple[str, int, int]]:
     """Yield ``(path, st_mtime_ns, st_size)`` for each audio file under ``root``.
 
@@ -88,6 +95,8 @@ def iter_audio_files(root: str, errors: list[str] | None = None) -> Iterator[tup
     stack = [root]
     while stack:
         directory = stack.pop()
+        if _is_build_output(directory):
+            continue
         try:
             st = os.stat(directory)
             if (st.st_dev, st.st_ino) in visited:
@@ -315,7 +324,7 @@ class Scanner:
                 # The decoder's values override the header's (see open_audio).
                 m = report.metadata
                 rec.sample_rate, rec.channels, rec.duration_sec = m.sample_rate, m.channels, m.duration_s
-                rec.chromaprint = self._chromaprint(path)
+                rec.chromaprint = self.chromaprint(path)
 
         try:
             after = os.stat(path)
@@ -338,7 +347,7 @@ class Scanner:
             log.exception("unexpected error analyzing %s", rec.file_path, exc_info=exc)
             rec.error = f"unexpected {type(exc).__name__}: {exc}"[:_MAX_ERROR_CHARS]
 
-    def _chromaprint(self, path: str) -> str | None:
+    def chromaprint(self, path: str) -> str | None:
         """Acoustic fingerprint via ``fpcalc``; ``None`` when it is not installed."""
         exe = shutil.which("fpcalc") if self.fingerprint else None
         if exe is None:
@@ -468,7 +477,7 @@ class _EventHandler(FileSystemEventHandler):
             if not raw:
                 continue
             path = os.fsdecode(raw)
-            if self._is_hidden(path):
+            if self._is_hidden(path) or _is_build_output(path):
                 continue
             if event.is_directory or is_audio_name(os.path.basename(path)):
                 self._scanner._schedule(self._root, path)

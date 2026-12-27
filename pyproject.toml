@@ -12,6 +12,7 @@ dependencies = [
     "scipy",
     "soundfile",
     "mutagen",
+    "Pillow",
     "pyloudnorm",
     "fastapi>=0.115",
     "uvicorn",

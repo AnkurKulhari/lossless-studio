@@ -1,3 +1,4 @@
+import { TrackActions } from "./TrackActions";
 import { ArrowDownWideNarrow, ArrowLeft, ArrowUpNarrowWide, Check, GitCompareArrows, LayoutGrid, List, Pencil, Play, Search, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { formatCount } from "../lib/format";
@@ -130,7 +131,11 @@ function SearchBox({ results }: { results: LibTrack[] }) {
           {artist && (
             <div className="mb-1 flex items-center gap-3 rounded-[14px] bg-white/[0.06] p-2.5">
               <Cover albumId={artist.albumId} className="size-14" iconSize={18} rounded="rounded-xl" />
-              <div className="min-w-0 flex-1 truncate text-[14px] font-semibold">{artist.name}</div>
+              <button type="button" aria-label={"View artist " + artist.name}
+                className="min-w-0 flex-1 truncate text-left text-[14px] font-semibold hover:underline"
+                onClick={() => { collapse(); useUi.getState().setPanel("Artists", artist.name); }}>
+                {artist.name}
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -344,6 +349,7 @@ export function TopBar({ shown, albumCount, results }: TopBarProps) {
       {selection.size > 0 && (
         <div role="toolbar" aria-label="Batch actions" className="mx-6 mb-2 flex h-12 items-center gap-2 rounded-2xl bg-surface px-3">
           <span className="px-1 text-[13px] font-medium tabular-nums">{formatCount(selection.size)} selected</span>
+          <TrackActions tracks={items.filter((t) => selection.has(t.id))} label="selected tracks" />
           <span className="mx-1 h-4 w-px bg-white/10" />
           <button
             type="button"

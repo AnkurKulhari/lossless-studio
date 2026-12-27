@@ -1,21 +1,9 @@
 /**
- * Streaming playback engine.
- *
- * Audio is streamed from `GET /api/tracks/{id}/stream` (HTTP Range) by two
- * persistent <audio> elements. The Mac app uses native media output. Other
- * platforms route each element through a GainNode and a shared master gain.
- *
- *   single mode   One voice plays; the other preloads the next track and takes
- *                 over a few milliseconds before the first one ends.
- *   compare mode  Both voices play the same timeline. Deck A and Deck B differ
- *                 only in which gain is open, so a switch is click-free and
- *                 lands on the same timestamp. Each deck's gain is trimmed so
- *                 both sit at the quieter deck's Integrated LUFS.
- *
- * Handoff between tracks is scheduled with a timer, not on the sample clock
- * (HTMLMediaElement has no sample-accurate start), so expect a gap of a few
- * milliseconds at best. See README for the trade-off.
+ * macOS single-track playback uses Core Audio with a predecoded successor.
+ * Web playback and loudness-matched A/B use two HTTP media elements.
  */
+import type { Track } from "../api/types";
+import { audioCommand, connectOutput, hasCoreAudio, useOutput, type AudioStatus } from "./output";
 import { streamUrl } from "../api/client";
 import { type Deck, dbToLinear, matchLoudness, volumeToGain } from "../lib/loudness";
 
@@ -41,7 +29,7 @@ export interface EngineState {
   matched: boolean;
 }
 
-type EngineEvent = "trackchange" | "ended";
+type EngineEvent = "trackchange" | "ended" | "started";
 type Listener = (trackId: number | null) => void;
 
 interface Voice {
@@ -109,6 +97,10 @@ export function describeMediaError(el: HTMLMediaElement): string {
 }
 
 export class AudioEngine {
+  private file: { id: number; path: string } | null = null;
+  private nextFile: { id: number; path: string } | undefined;
+  private position = 0;
+  private measuredAt = 0;
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
   private voices: Voice[] = [];
@@ -121,7 +113,8 @@ export class AudioEngine {
   private timer: ReturnType<typeof setInterval> | null = null;
   private state: EngineState = INITIAL;
   private listeners = new Set<() => void>();
-  private handlers: Record<EngineEvent, Set<Listener>> = { trackchange: new Set(), ended: new Set() };
+  private handlers: Record<EngineEvent, Set<Listener>> = { trackchange: new Set(), ended: new Set(), started: new Set() };
+  private pendingStart = false;
   private seekListeners = new Set<(seconds: number) => void>();
   /** Where a requested seek is going; reported as the playhead until the element confirms it. */
   private seekTarget: number | null = null;
@@ -171,8 +164,82 @@ export class AudioEngine {
 
   /** Playhead of the audible track, in seconds. Cheap enough to call every frame. */
   getCurrentTime(): number {
+    if (this.file) {
+      const elapsed = this.state.playing && !this.state.buffering ? (performance.now() - this.measuredAt) / 1000 : 0;
+      return Math.min(this.state.duration || Infinity, this.position + elapsed);
+    }
     // WebKit keeps reporting the old position until `seeked`, so report the target meanwhile.
     return this.seekTarget ?? this.audible()?.el.currentTime ?? 0;
+  }
+
+  // -- Core Audio ----------------------------------------------------------
+
+  connect = () => connectOutput((status) => this.receive(status), () => {
+    if (!this.file) return;
+    this.pause();
+    this.set({ error: null });
+  });
+
+  private command(action: string, args: object = {}) {
+    const generation = this.token;
+    void audioCommand(action, { generation, ...args }).catch((err) => {
+      if (generation === this.token) this.set({ playing: false, buffering: false, error: "Core Audio failed. " + String(err) });
+    });
+  }
+
+  private startFile(action: "start" | "seek" = "start") {
+    const { settings } = useOutput.getState();
+    if (settings.mode === "exact" && this.volume !== 1) {
+      this.set({ error: "Bit-perfect playback requires 100% player volume.", playing: false, buffering: false });
+      return;
+    }
+    this.token++;
+    this.set({ playing: true, buffering: true, error: null });
+    this.command(action, {
+      track: this.file, next: this.nextFile, position: this.position, gain: volumeToGain(this.volume), settings,
+    });
+  }
+
+  private receive(status: AudioStatus) {
+    if (!this.file || this.token !== status.generation) return;
+    if (status.error) {
+      this.position = this.getCurrentTime();
+      useOutput.setState({ active: null });
+      this.set({ playing: false, buffering: false, error: status.error });
+      return;
+    }
+    if (status.changed) {
+      if (status.id !== this.nextFile?.id) {
+        // A queue edit crossed the hardware boundary. Reconcile with the edited queue.
+        this.pause();
+        this.emit("ended", this.file.id);
+        return;
+      }
+      this.file = this.nextFile;
+      this.nextFile = undefined;
+      this.pendingStart = true;
+    }
+    const { id, duration, position, started, ended, device, deviceVolume, rate, exact } = status;
+    this.position = position;
+    this.measuredAt = performance.now();
+    const active = useOutput.getState().active;
+    if (ended) useOutput.setState({ active: null });
+    else if (started && (active?.device !== device || active.rate !== rate || active.exact !== exact ||
+        active.deviceVolume !== deviceVolume))
+      useOutput.setState({ active: { device, deviceVolume, rate, exact } });
+    this.set({ trackId: id, duration, playing: !ended, buffering: !started && !ended });
+    if (status.changed) {
+      this.emit("trackchange", id);
+      this.notifySeek(position);
+    }
+    if (started && this.pendingStart) {
+      this.pendingStart = false;
+      this.emit("started", id);
+    }
+    if (ended) {
+      this.pendingStart = true;
+      this.emit("ended", id);
+    }
   }
 
   // -- setup ----------------------------------------------------------------
@@ -208,7 +275,14 @@ export class AudioEngine {
       el.volume = 0;
     }
     const voice: Voice = { el, gain, level: 0, fade: null, trackId: null, failed: false, draining: false, retries: 0 };
-    el.addEventListener("playing", () => (voice.retries = 0));
+    el.addEventListener("playing", () => {
+      voice.retries = 0;
+      // A resume, seek or recovery can fire playing again for the same listen.
+      if (this.pendingStart && this.state.mode === "single" && this.isAudible(index) && !el.paused) {
+        this.pendingStart = false;
+        this.emit("started", voice.trackId);
+      }
+    });
     el.addEventListener("seeked", () => this.onSeeked(index));
 
     el.addEventListener("ended", () => this.onEnded(index));
@@ -333,7 +407,22 @@ export class AudioEngine {
   // -- single-track playback -----------------------------------------------
 
   /** Make `trackId` the audible track, optionally starting it at `startAt` seconds. */
-  async load(trackId: number, opts: { autoplay?: boolean; startAt?: number } = {}): Promise<void> {
+  async load(track: number | Track, opts: { autoplay?: boolean; startAt?: number } = {}): Promise<void> {
+    const trackId = typeof track === "number" ? track : track.id;
+    if (hasCoreAudio && typeof track !== "number") {
+      if (this.file) this.pause();
+      this.token++;
+      this.cancelSeek();
+      for (const voice of this.voices) this.release(voice);
+      this.file = { id: track.id, path: track.file_path };
+      this.nextFile = undefined;
+      this.pendingStart = true;
+      this.position = opts.startAt ?? 0;
+      this.set({ ...INITIAL, trackId, duration: track.duration_sec ?? 0 });
+      this.updateTimer();
+      if (opts.autoplay ?? true) this.startFile();
+      return;
+    }
     this.preparePlayback();
     this.token++;
     this.cancelSeek();
@@ -353,7 +442,18 @@ export class AudioEngine {
     voice.draining = false;
     this.queuedNext = undefined;
     this.setGain(voice, 1, true);
-    voice.el.currentTime = opts.startAt ?? 0;
+    this.pendingStart = true;
+    const start = opts.startAt ?? 0;
+    if (start > 0 && voice.el.readyState === 0) {
+      // Some WebKit versions drop seeks made before the stream metadata arrives.
+      const token = this.token;
+      this.seekTarget = start;
+      voice.el.addEventListener("loadedmetadata", () => {
+        if (this.token === token && this.seekTarget === start) this.applySeek(start);
+      }, { once: true });
+    } else {
+      voice.el.currentTime = start;
+    }
     this.set({
       mode: "single",
       trackId,
@@ -366,7 +466,15 @@ export class AudioEngine {
   }
 
   /** Preload the track that should follow the current one, or `null` for none. */
-  setNext(trackId: number | null): void {
+  setNext(track: number | Track | null): void {
+    const trackId = typeof track === "number" ? track : track?.id ?? null;
+    if (this.file) {
+      const next = track && typeof track !== "number" ? { id: track.id, path: track.file_path } : undefined;
+      if (next?.id === this.nextFile?.id && next?.path === this.nextFile?.path) return;
+      this.nextFile = next;
+      if (this.state.playing) this.command("next", { next: this.nextFile });
+      return;
+    }
     if (this.voices.length === 0 || this.state.mode !== "single") return;
     const standby = this.voices[1 - this.active]!;
     if (standby.draining) {
@@ -386,6 +494,10 @@ export class AudioEngine {
   }
 
   async play(): Promise<void> {
+    if (this.file) {
+      if (!this.state.playing) this.startFile();
+      return;
+    }
     this.preparePlayback();
     try {
       if (this.state.mode === "single") {
@@ -409,6 +521,15 @@ export class AudioEngine {
   }
 
   pause(): void {
+    if (this.file) {
+      if (!this.state.playing) return;
+      this.position = this.getCurrentTime();
+      this.token++;
+      this.command("stop");
+      useOutput.setState({ active: null });
+      this.set({ playing: false, buffering: false });
+      return;
+    }
     for (const v of this.voices) if (!v.el.paused && !v.draining) v.el.pause();
     this.syncPlaying();
   }
@@ -421,6 +542,13 @@ export class AudioEngine {
   seek(seconds: number): void {
     const dur = this.state.duration;
     const t = Math.max(0, dur > 0 ? Math.min(seconds, dur) : seconds);
+    if (this.file) {
+      this.position = t;
+      this.measuredAt = performance.now();
+      if (this.state.playing) this.startFile("seek");
+      this.notifySeek(t);
+      return;
+    }
     if (this.seekVoices().length === 0) return;
     this.seekTarget = t;
     this.notifySeek(t);
@@ -482,8 +610,23 @@ export class AudioEngine {
     this.finishSeek();
   }
 
+  setDeviceVolume = (level: number) => {
+    const { settings, active } = useOutput.getState();
+    if (this.file && this.state.playing && settings.mode === "exclusive" && active?.deviceVolume != null &&
+        level >= 0 && level <= 1) this.command("deviceVolume", { level });
+  };
+
   setVolume(volume: number): void {
     this.volume = volume;
+    if (this.file) {
+      if (this.state.playing && useOutput.getState().settings.mode === "exact" && volume !== 1) {
+        this.pause();
+        this.set({ error: "Bit-perfect playback paused because volume changed." });
+        return;
+      }
+      if (this.state.playing) this.command("volume", { gain: volumeToGain(volume) });
+      return;
+    }
     // During a seek fade the new volume is applied when the fade ends.
     if (!this.ducked) this.updateVolume(VOLUME_TIME_CONSTANT_S);
   }
@@ -495,15 +638,20 @@ export class AudioEngine {
    * audible. The shared timeline carries over from whatever is playing.
    */
   async enterCompare(a: TrackRef, b: TrackRef, active: Deck, opts: { autoplay?: boolean } = {}): Promise<void> {
+    const wasPlaying = this.state.playing;
+    const fileTime = this.file && [a.id, b.id].includes(this.file.id) ? this.getCurrentTime() : null;
+    if (this.file) {
+      this.pause();
+      this.file = null;
+      this.nextFile = undefined;
+    }
     this.preparePlayback();
     this.cancelSeek();
     const token = ++this.token;
-
-    const wasPlaying = this.state.playing;
     const current = this.audible();
     const keepsTimeline =
       this.state.mode === "compare" || (current?.trackId != null && (current.trackId === a.id || current.trackId === b.id));
-    const position = keepsTimeline && current ? current.el.currentTime : 0;
+    const position = fileTime ?? (keepsTimeline && current ? current.el.currentTime : 0);
 
     // Reuse a voice that already holds one of the tracks.
     const holds = (id: number) => this.voices.findIndex((v) => v.trackId === id && !v.failed);
@@ -528,6 +676,7 @@ export class AudioEngine {
     this.queuedNext = undefined;
 
     const match = matchLoudness(a.lufs, b.lufs);
+    this.pendingStart = false;
     this.set({
       mode: "compare",
       activeDeck: active,
@@ -573,8 +722,12 @@ export class AudioEngine {
   }
 
   /** Leave compare mode, keeping `keep` (default: the audible deck) playing. */
-  exitCompare(keep?: Deck): void {
+  exitCompare(keep?: Deck, track?: Track): void {
     if (this.state.mode !== "compare") return;
+    if (hasCoreAudio && track) {
+      void this.load(track, { autoplay: this.state.playing, startAt: this.getCurrentTime() });
+      return;
+    }
     this.token++;
     this.leaveCompare(keep);
     this.syncPlaying();
@@ -633,6 +786,7 @@ export class AudioEngine {
   }
 
   private handoff(from: Voice, to: Voice): void {
+    this.pendingStart = true;
     this.active = 1 - this.active;
     from.draining = true;
     to.el.currentTime = 0;
@@ -663,6 +817,7 @@ export class AudioEngine {
     if (this.state.mode === "compare") {
       for (const d of ["A", "B"] as const) this.voices[this.deckVoice[d]]!.el.pause();
     }
+    this.pendingStart = this.state.mode === "single";
     this.syncPlaying();
     this.emit("ended", this.state.trackId);
   }

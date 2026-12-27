@@ -196,6 +196,33 @@ it("discards a pending retry when the voice loads another track", async () => {
   expect(el(0).paused).toBe(true);
 });
 
+it("counts actual playback once per load or handoff, ignoring restores, seeks and resumes", async () => {
+  vi.useFakeTimers();
+  const started = vi.fn();
+  engine.on("started", started);
+  await engine.load(1, { autoplay: false, startAt: 25 });
+  engine.setNext(2);
+  expect(started).not.toHaveBeenCalled();
+  await engine.play();
+  el(0).dispatchEvent(new Event("playing"));
+  engine.pause();
+  await engine.play();
+  el(0).dispatchEvent(new Event("playing"));
+  engine.seek(50);
+  vi.advanceTimersByTime(50);
+  el(0).dispatchEvent(new Event("seeked"));
+  el(0).dispatchEvent(new Event("playing"));
+  expect(started.mock.calls).toEqual([[1]]);
+  el(0).currentTime = 99.97;
+  vi.advanceTimersByTime(50);
+  el(0).dispatchEvent(new Event("playing"));
+  el(1).dispatchEvent(new Event("playing"));
+  expect(started.mock.calls).toEqual([[1], [2]]);
+  await engine.load(2);
+  el(1).dispatchEvent(new Event("playing"));
+  expect(started.mock.calls).toEqual([[1], [2], [2]]);
+});
+
 describe("gapless handoff", () => {
   it("does not advance the queue during a seek away from the end", async () => {
     vi.useFakeTimers();
@@ -274,6 +301,21 @@ describe("Mac desktop media output", () => {
     vi.useFakeTimers();
     vi.stubGlobal("location", { protocol: "tauri:" });
     vi.stubGlobal("AudioContext", undefined);
+  });
+
+  it("restores the position once metadata arrives without playing or seeking a replacement song", async () => {
+    vi.stubGlobal("Audio", class extends FakeAudio { readyState = 0; });
+    await engine.load(1, { autoplay: false, startAt: 32 });
+    expect(engine.getCurrentTime()).toBe(32);
+    expect(el(0).currentTime).toBe(0);
+    el(0).readyState = 1;
+    el(0).dispatchEvent(new Event("loadedmetadata"));
+    expect(el(0)).toMatchObject({ paused: true, currentTime: 32 });
+    el(0).readyState = 0;
+    await engine.load(2, { autoplay: false, startAt: 15 });
+    await engine.load(3, { autoplay: false });
+    el(0).dispatchEvent(new Event("loadedmetadata"));
+    expect(el(0)).toMatchObject({ paused: true, currentTime: 0 });
   });
 
   it("keeps a single stream audible across fullscreen and overlapping seeks", async () => {

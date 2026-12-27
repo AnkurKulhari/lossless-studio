@@ -190,7 +190,7 @@ def _row(library: Library, track_id: int):
     return row
 
 
-def save_lyrics(library: Library, track_id: int, text: str) -> str:
+def save_lyrics(library: Library, track_id: int, text: str, *, expected: str | None = None) -> str:
     """Write ``text`` as the track's embedded lyrics. Returns the normalized text.
 
     Raises ``KeyError``, ``LyricsError``, ``FileChangedError`` and ``TagError``.
@@ -207,6 +207,8 @@ def save_lyrics(library: Library, track_id: int, text: str) -> str:
         raise LyricsError(f"lyrics cannot be saved into {container.value} files")
 
     def check(original: Path, scratch: Path) -> None:
+        if expected is not None and (read_embedded_lyrics(original) or "") != expected:
+            raise FileChangedError("Lyrics changed since you opened the editor. Reload before saving.")
         if embedded_picture_hashes(scratch) != embedded_picture_hashes(original):
             raise TagError("embedded pictures would have changed; the original was left untouched")
         if read_embedded_lyrics(scratch) != text:

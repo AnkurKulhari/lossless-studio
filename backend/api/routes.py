@@ -4,13 +4,23 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 from enum import StrEnum
+from io import BytesIO
+from pathlib import Path
+from threading import BoundedSemaphore
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, StreamingResponse
+from PIL import Image, ImageOps
+from pydantic import BaseModel, ConfigDict, Field
+import soundfile as sf
 
+from backend.api import recovery
+from backend.api.waveform import waveform
+from backend.api.webclient import ServiceUnavailable
 from backend.api.schemas import (
     BatchTagsRequest,
     BatchTagsResponse,
@@ -130,6 +140,12 @@ async def scan_status(
 # ---------------------------------------------------------------------------
 
 
+@router.get("/library/health")
+def library_health(state: State) -> dict[str, Any]:
+    """Return tracks missing album artwork and duplicate candidates from the last scan."""
+    return state.library.library_health()
+
+
 @router.get("/tracks", response_model=TrackPage)
 def list_tracks(
     state: State,
@@ -190,6 +206,41 @@ def _require_track(state: AppState, track_id: int) -> Any:
     return row
 
 
+@router.get("/tracks/{track_id}/waveform")
+def track_waveform(track_id: int, state: State) -> list[int]:
+    path = Path(_require_track(state, track_id)["file_path"])
+    if not path.is_file():
+        raise HTTPException(404, "audio file is missing from disk")
+    try:
+        return waveform(path)
+    except (sf.SoundFileError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise HTTPException(422, "Cannot decode waveform for this file.") from exc
+
+
+class MetadataLookup(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source: Literal["library", "acoustid", "itunes"]
+    term: str = Field(default="", max_length=300)
+
+
+@router.post("/tracks/{track_id}/metadata/lookup")
+def lookup_metadata(track_id: int, body: MetadataLookup, state: State) -> list[dict]:
+    track = _require_track(state, track_id)
+    if body.source == "library":
+        return state.library.matching_tags(track_id)
+    try:
+        if body.source == "itunes":
+            if not body.term.strip():
+                raise HTTPException(422, "Enter a title or artist.")
+            return recovery.search_songs(body.term.strip())
+        fingerprint = track["chromaprint"] or state.scanner.chromaprint(track["file_path"])
+        if not fingerprint or not track["duration_sec"]:
+            raise HTTPException(422, "No fingerprint available. Install fpcalc or search by title.")
+        return recovery.identify(fingerprint, track["duration_sec"])
+    except ServiceUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
 @router.get("/tracks/{track_id}/report")
 def track_report(track_id: int, state: State) -> dict[str, Any]:
     """Full DSP metrics (integrity, loudness, clipping, transcode), without the spectrogram."""
@@ -245,20 +296,41 @@ def track_stream(track_id: int, state: State, request: Request) -> Response:
 # ---------------------------------------------------------------------------
 
 
+_thumbnail_slots = BoundedSemaphore(2)
+
+
+def _thumbnail(data: bytes) -> tuple[bytes, str]:
+    # Limit concurrent decodes when an entire grid of high-resolution artwork appears.
+    with _thumbnail_slots, Image.open(BytesIO(data)) as image:
+        image.thumbnail((480, 480))
+        thumb = ImageOps.exif_transpose(image)
+        out = BytesIO()
+        if thumb.has_transparency_data:
+            thumb.convert("RGBA").save(out, "PNG")
+            return out.getvalue(), "image/png"
+        thumb.convert("RGB").save(out, "JPEG", quality=88)
+        return out.getvalue(), "image/jpeg"
+
+
 @router.get("/albums/{album_id}/cover")
-def album_cover(album_id: int, state: State, request: Request) -> Response:
-    """Embedded cover art, as extracted during the scan."""
+def album_cover(album_id: int, state: State, request: Request, thumbnail: bool = False) -> Response:
+    """Original artwork for Now Playing, or a shared preview for library views."""
     cover = state.library.get_album_cover(album_id)
     if cover is None:
         raise HTTPException(404, "no cover art")
     data, mime, sha256 = cover
     headers = {
-        "ETag": f'"{sha256}"',
+        "ETag": f'"{sha256}-480"' if thumbnail else f'"{sha256}"',
         "Cache-Control": "private, max-age=300",
         "X-Content-Type-Options": "nosniff",
     }
     if request.headers.get("if-none-match") == headers["ETag"]:
         return Response(status_code=304, headers=headers)
+    if thumbnail:
+        try:
+            data, mime = _thumbnail(data)
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            raise HTTPException(422, "Cannot decode album artwork") from exc
     return Response(content=data, media_type=mime, headers=headers)
 
 
@@ -266,20 +338,27 @@ def album_cover(album_id: int, state: State, request: Request) -> Response:
 # Lyrics
 # ---------------------------------------------------------------------------
 
-from pathlib import Path  # noqa: E402
-
-from pydantic import BaseModel, ConfigDict, Field  # noqa: E402
-
-from backend.api.webclient import ServiceUnavailable  # noqa: E402
-from backend.db.lyrics import WRITABLE_CONTAINERS, LyricsError, parse_lyrics, read_embedded_lyrics  # noqa: E402
+from backend.db.lyrics import WRITABLE_CONTAINERS, LyricsError, parse_lyrics, read_embedded_lyrics, validate_lyrics_text  # noqa: E402
 from backend.db.tagger import FileChangedError, save_lyrics  # noqa: E402
 from backend.db.tags import TagError  # noqa: E402
 from backend.dsp import DspError, sniff_container  # noqa: E402
 
 
-class LyricsSaveIn(BaseModel):
+class LyricsText(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: str = Field(min_length=1, max_length=100_000)
+
+
+class LyricsSaveIn(LyricsText):
+    expected: str | None = None
+
+
+@router.post("/lyrics/preview")
+def preview_lyrics(body: LyricsText) -> dict[str, Any]:
+    try:
+        return parse_lyrics(validate_lyrics_text(body.text)).to_dict()
+    except LyricsError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 class ArtworkUndoIn(BaseModel):
@@ -341,7 +420,7 @@ def put_lyrics(track_id: int, body: LyricsSaveIn, state: State) -> dict[str, Any
     """Write lyrics into the file's tags. Audio data is never rewritten."""
     track = _require_track(state, track_id)
     try:
-        save_lyrics(state.library, track_id, body.text)
+        save_lyrics(state.library, track_id, body.text, expected=body.expected)
     except (FileNotFoundError, KeyError) as exc:
         raise HTTPException(404, "track or audio file is missing") from exc
     except LyricsError as exc:

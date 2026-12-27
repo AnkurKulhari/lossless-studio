@@ -1,12 +1,12 @@
-import { AudioLines, FolderSearch, RotateCcw, SlidersHorizontal, type LucideIcon } from "lucide-react";
+import { Activity, AudioLines, FolderSearch, Heart, History, ListMusic, RotateCcw, Settings, SlidersHorizontal, Users, type LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { formatSampleRate } from "../lib/format";
 import { BIT_DEPTH_OPTIONS, CODEC_OPTIONS, isFacetActive, MAX_DR, SAMPLE_RATE_OPTIONS } from "../lib/query";
-import { useUi } from "../state/ui";
+import { useUi, type Panel } from "../state/ui";
+import { useLibrary } from "../state/library";
+import { Collections } from "./Collections";
 import { ScannerCard } from "./ScannerCard";
 import { Slider } from "./Slider";
-
-type Panel = "filters" | "scan";
 
 function toggle<T>(list: T[], value: T): T[] {
   return list.includes(value) ? list.filter((v) => v !== value) : [...list, value];
@@ -136,7 +136,8 @@ function RailButton({
 
 /** Slim left rail: brand mark, library filters and the folder scanner, each in a popover. */
 export function Rail() {
-  const [panel, setPanel] = useState<Panel | null>(null);
+  const panel = useUi((s) => s.panel);
+  const setPanel = useUi((s) => s.setPanel);
   const filtered = useUi((s) => isFacetActive(s.facets));
   const ref = useRef<HTMLDivElement>(null);
 
@@ -150,9 +151,18 @@ export function Rail() {
       window.removeEventListener("pointerdown", onDown);
       window.removeEventListener("keydown", onKey);
     };
-  }, [panel]);
+  }, [panel, setPanel]);
 
-  const flip = (p: Panel) => setPanel((cur) => (cur === p ? null : p));
+  const collection = panel === "scan" || panel === "filters" ? null : panel;
+  const hasCatalog = useLibrary((s) => s.catalog !== null);
+  useEffect(() => {
+    if (!collection || hasCatalog) return;
+    const ui = useUi.getState();
+    if (filtered) ui.resetFacets();
+    if (ui.section === "hires" || ui.section === "flagged") ui.setSection("all");
+  }, [collection, filtered, hasCatalog]);
+
+  const flip = (p: Panel) => setPanel(panel === p ? null : p);
 
   return (
     <div ref={ref} className="relative z-40 flex shrink-0 py-3 pl-3">
@@ -160,10 +170,20 @@ export function Rail() {
         <div className="mb-3 grid size-10 place-items-center rounded-xl bg-white text-black" title="Lossless Studio">
           <AudioLines size={19} strokeWidth={2.5} />
         </div>
+        <RailButton icon={Heart} label="Favorites" active={panel === "Favorites"} onClick={() => flip("Favorites")} />
+        <RailButton icon={ListMusic} label="Playlists" active={panel === "Playlists"} onClick={() => flip("Playlists")} />
+        <RailButton icon={Users} label="Artists" active={panel === "Artists"} onClick={() => flip("Artists")} />
+        <RailButton icon={History} label="Listening history" active={panel === "History"} onClick={() => flip("History")} />
+        <RailButton icon={Activity} label="Library Health" active={panel === "Library Health"} onClick={() => flip("Library Health")} />
         <RailButton icon={SlidersHorizontal} label="Filters" active={panel === "filters"} dot={filtered} onClick={() => flip("filters")} />
         <RailButton icon={FolderSearch} label="Folder scanner" active={panel === "scan"} onClick={() => flip("scan")} />
+        <div className="mt-auto">
+          <RailButton icon={Settings} label="Settings" active={false} onClick={() => useUi.getState().setSettingsOpen(true)} />
+        </div>
       </nav>
-      {panel && (
+      {collection ? (
+        <Collections title={collection} close={() => setPanel(null)} />
+      ) : panel && (
         <div
           className="absolute top-3 left-[88px] w-[300px] rounded-[20px] bg-raised p-4 shadow-2xl shadow-black/60 ring-1 ring-white/[0.06] [animation:pop-in_0.16s_ease-out]"
           role="dialog"
